@@ -9,16 +9,16 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentType,
 } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
-import { StageplayExplorer } from './stageplay/StageplayExplorer'
+import { stageplayDockPanels, type StageplayDockHost } from './stageplay/dockPanels'
+import { createAssetActions } from './assetManager/assetActions'
 import { commitOrganization, placeSource, relocatedExplorer, withExplorer } from '../explorerShell'
 import { emptyOrganization } from '../project/explorerOrganization'
 import { sourcePathKnownToServer } from '../project/projectFs'
 import { notify } from '../activity'
 import { ServiceError } from '../collab/protocol'
-import { PanelDock, resetPanelDock, type DockPanelSpec } from '../ui/PanelDock'
+import { PanelDock, resetPanelDock } from '../ui/PanelDock'
 import { EditorDock, resetEditorDock } from '../ui/EditorDock'
 import {
   editorPageKey,
@@ -35,6 +35,8 @@ import {
   splitAgentLockPaths,
 } from './stageplay/agentLockTargets'
 
+/** 剧本自己的停靠布局。历史默认键，别的视图不要复用。 */
+const STAGEPLAY_DOCK_KEY = 'hanshu.panelDock'
 const STAGEPLAY_EDITOR_DOCK_KEY = 'hanshu.stageplayEditorDock.v1'
 import {
   alertDialog,
@@ -83,14 +85,11 @@ import { bindTaggedCommentHotkeys } from '../monaco/taggedComment'
 import { bindChoiceInsertHotkeys } from '../monaco/choiceInsert'
 import { bindCopyDialogueHotkey } from '../monaco/copyDialogue'
 import {
-  SPEAKER_SLOT_COUNT,
   applySpeakerInsert,
   bindSpeakerHotkeys,
   createDefaultRoles,
   extractSpeakersFromText,
   fillRolesFromSpeakers,
-  numpadHint,
-  numpadLabel,
 } from '../monaco/speakerInsert'
 import {
   createScript,
@@ -107,13 +106,10 @@ import {
   isManualFileName,
   registerAsset,
   removeAssetMeta,
-  removeAssetFolder,
   saveWorkspace,
   getExtension,
   sourcePathOf,
-  toggleAssetsCollapsed,
   updateScriptContent,
-  ensureAssetFolder,
   isVoiceMapFile,
   type Workspace,
 } from '../workspace'
@@ -133,16 +129,9 @@ import {
   parseVoiceRefContent,
 } from '../i18n/voiceMap'
 import { createVoiceOps, type VoiceOps } from '../i18n/voiceOps'
-import {
-  normalizeSourcePath,
-  voiceRootDir,
-} from '../i18n/localeLayout'
-import { assetFileName, normalizeAssetPath, normalizeFolderPath } from '../assets/paths'
-import {
-  moveAssetToDir,
-  moveScriptToPackage,
-  renameScriptAssets,
-} from '../workspaceMove'
+import { normalizeSourcePath, voiceRootDir } from '../i18n/localeLayout'
+import { assetFileName } from '../assets/paths'
+import { moveScriptToPackage, renameScriptAssets } from '../workspaceMove'
 import {
   assetCacheEpoch,
   deleteAssetBlob,
@@ -163,7 +152,7 @@ import { MarkdownPreview } from '../MarkdownPreview'
 import { HscPreview } from '../HscPreview'
 import { AssetPreview } from '../AssetPreview'
 import { activateBuiltinPlugins, pluginLoader } from '../app/pluginLoader'
-import type { PanelContribution, PanelHostProps } from '../plugin-sdk'
+import type { PanelContribution } from '../plugin-sdk'
 import {
   type BoundProject,
   removeSourceFromDisk,
@@ -203,7 +192,6 @@ import { createVoiceDiskSink } from '../project/voiceDiskSink'
 import type { DragSource } from '../drag/dragPayload'
 import { TextUnitMenu, type TextUnitMenuItem } from '../TextUnitMenu'
 import {
-  RecordingStudio,
   type StudioMode,
   type StudioSourceMode,
   type StudioTtsStatus,
@@ -1141,37 +1129,6 @@ export const StageplayWorkspace = forwardRef<
   }
 
   /** 资产换目录（blob 与元数据一起搬；模型变换走 workspaceMove 的纯函数） */
-  const applyAssetMove = (
-    assetId: string,
-    targetPackageId: string,
-    targetDir: string,
-  ) => {
-    const result = moveAssetToDir(
-      workspaceRef.current,
-      assetId,
-      targetPackageId,
-      targetDir,
-    )
-    if (!result) return
-    const client = projectRef.current?.handle.client
-    void (async () => {
-      const blob = await getAssetBlob(result.fromPackageId, result.fromPath)
-      if (!blob) return
-      if (client) {
-        if (client.transactions.stagedWrites().some(edit => edit.path === result.fromPath)) throw new Error('该资产还有未保存的修改，请先保存再移动')
-        await client.apply([
-          ...(client.entry(result.fromPath) ? [{ op: 'move' as const, path: result.fromPath, destination: result.toPath }] : []),
-          { op: 'write', path: result.toPath, data: blob },
-        ], '移动资产及当前内容')
-      }
-      if (projectRef.current?.handle.client !== client) return
-      await putAssetBlob(result.toPackageId, result.toPath, blob)
-      await deleteAssetBlob(result.fromPackageId, result.fromPath)
-      const current = moveAssetToDir(workspaceRef.current, assetId, targetPackageId, targetDir)
-      if (current) commitWorkspace(current.workspace)
-    })().catch(e => void alertDialog(`移动资产失败：${String(e)}`))
-  }
-
   const handleDropIntoFolder = (
     targetPackageId: string,
     targetDir: string,
@@ -1182,7 +1139,7 @@ export const StageplayWorkspace = forwardRef<
       return
     }
     if (source.kind !== 'asset') return
-    applyAssetMove(source.assetId, targetPackageId, targetDir)
+    assetActions.moveAsset(source.assetId, targetPackageId, targetDir)
   }
 
   /**
@@ -1212,6 +1169,23 @@ export const StageplayWorkspace = forwardRef<
       confirm: (message) => confirmDialog(message),
       alert: (message) => alertDialog(message),
     })
+
+  /**
+   * `assets/` 的写操作住在 `assetManager/assetActions.ts`：这里只注入工作区投影、工程句柄与
+   * 配音资产连带删除，面板拿到的是一份能力对象。每次渲染重建闭包，和原先的内联写法一致。
+   */
+  const assetActions = createAssetActions({
+    workspaceRef,
+    projectRef,
+    commitWorkspace,
+    flushEditorInto,
+    isLocked: (path) => folderHasLockedAsset(agentLockedAssetPathsRef.current, path),
+    // 配音库与文本绑定跟着资产集合走：删掉一份音频，录音棚的列表要立刻反映
+    onAssetsChanged: () => {
+      voiceLibraryRef.current?.notifyAssetsChanged()
+      textBindingRef.current?.refreshVoice()
+    },
+  })
 
   // ——————————————————————————————————————————————————————————————
   //  录音棚接线
@@ -1933,16 +1907,6 @@ export const StageplayWorkspace = forwardRef<
     setRoles(createDefaultRoles())
   }
 
-  const openAsset = (assetId: string) => {
-    const hit = findAsset(workspaceRef.current, assetId)
-    if (!hit) return
-    // 先落盘当前剧本
-    commitWorkspace({
-      ...flushEditorInto(workspaceRef.current),
-      activeAssetId: assetId,
-    })
-  }
-
   const visibleEditorPage = (ws: Workspace): EditorPage | null => {
     if (ws.activeAssetId && findAsset(ws, ws.activeAssetId)) return { kind: 'asset', id: ws.activeAssetId }
     if (ws.activeScriptId && findScript(ws, ws.activeScriptId)) return { kind: 'script', id: ws.activeScriptId }
@@ -1973,7 +1937,7 @@ export const StageplayWorkspace = forwardRef<
 
   const selectEditorPage = (page: EditorPage) => {
     if (page.kind === 'script') openScript(page.id)
-    else openAsset(page.id)
+    else assetActions.openAsset(page.id)
   }
 
   /**
@@ -2131,10 +2095,6 @@ export const StageplayWorkspace = forwardRef<
       // 预设声明过固定音色表时才预填音色（如 [OI]）；否则留空由方案表单要
       firstVoiceId: firstService?.preset?.voices?.[0] ?? null,
     }
-  }
-
-  const handleToggleAssets = (packageId: string) => {
-    commitWorkspace(toggleAssetsCollapsed(workspaceRef.current, packageId))
   }
 
   /**
@@ -2349,138 +2309,6 @@ export const StageplayWorkspace = forwardRef<
     }
   }
 
-  const handleDeleteAsset = (assetId: string) => {
-    const hit = findAsset(workspaceRef.current, assetId)
-    if (!hit) return
-    // 资源树按行禁用了；这里再兜一层，防止从其它入口删到被锁的语言文件
-    if (isLockedAssetPath(agentLockedAssetPathsRef.current, hit.asset.path)) {
-      void alertDialog(
-        `「${hit.asset.path}」正被 Agent 使用（锁未释放），暂不能删除；等解锁后再试。`,
-      )
-      return
-    }
-    void confirmDialog({ message: `删除资产「${hit.asset.path}」？`, danger: true }).then(async (ok) => {
-      if (!ok) return
-      try {
-        await voiceOps().removeAssetEverywhere(hit.pkg.id, [hit.asset.path])
-      } catch (error) {
-        await alertDialog(`资产未删除：${String(error)}`)
-      }
-    })
-  }
-
-  const handleNewAssetFolder = (packageId: string, parentPath: string) => {
-    void promptDialog({
-      title: '新建文件夹',
-      message: '文件夹名不能包含 \\ / : * ? " < > |',
-      defaultValue: 'voice',
-      validate: (value) => {
-        if (!value.trim()) return '名字不能为空'
-        if (/[\\/:*?"<>|]/.test(value.trim())) return '文件夹名不能包含 \\ / : * ? " < > |'
-        return null
-      },
-    }).then((name) => {
-      if (!name?.trim()) return
-      const folder = normalizeFolderPath(`${parentPath}/${name.trim()}`)
-      if (!folder || folder === 'assets') {
-        void alertDialog('文件夹路径无效')
-        return
-      }
-      const client = projectRef.current?.handle.client
-      if (client) void client.apply([{ op: 'mkdir', path: folder }]).then(() => commitWorkspace(ensureAssetFolder(workspaceRef.current, packageId, folder))).catch((error) => { void alertDialog(String(error)) })
-    })
-  }
-
-  const handleDeleteAssetFolder = (packageId: string, folderPath: string) => {
-    if (folderPath === 'assets') return
-    // 删除目录 = 删除其下全部资产；有被锁语言文件时整目录都别动
-    if (folderHasLockedAsset(agentLockedAssetPathsRef.current, folderPath)) {
-      void alertDialog(
-        `「${folderPath}」内有正被 Agent 使用的资产（锁未释放），暂不能删除；等解锁后再试。`,
-      )
-      return
-    }
-    void confirmDialog({ message: `删除文件夹「${folderPath}」及其下全部资产？`, danger: true }).then((ok) => {
-      if (!ok) return
-      const client = projectRef.current?.handle.client
-      void (async () => {
-        if (client?.transactions.stagedWrites().some((edit) => edit.path.startsWith(`${folderPath}/`))) throw new Error('文件夹内还有未保存的修改，请先保存或处理提交记录')
-        if (client?.entry(folderPath)) await client.apply([{ op: 'remove', path: folderPath }], '删除资产文件夹')
-        if (projectRef.current?.handle.client !== client) return
-        const { workspace: next, removed } = removeAssetFolder(workspaceRef.current, packageId, folderPath)
-        for (const asset of removed) await deleteAssetBlob(packageId, asset.path)
-        commitWorkspace(next)
-      })().catch((error) => { void alertDialog(`删除文件夹未完成：${String(error)}`) })
-    })
-  }
-
-  const handleImportAssets = async (
-    packageId: string,
-    files: FileList | File[],
-    targetDir = 'assets',
-  ) => {
-    const list = Array.from(files)
-    if (list.length === 0) return
-
-    const baseDir = normalizeFolderPath(targetDir) ?? 'assets'
-    let next = ensureAssetFolder(workspaceRef.current, packageId, baseDir)
-    let lastAssetId: string | null = null
-    const failed: string[] = []
-    const lockedFiles: string[] = []
-
-    for (const file of list) {
-      const withPath = file as File & { webkitRelativePath?: string }
-      const rel =
-        withPath.webkitRelativePath && withPath.webkitRelativePath.length > 0
-          ? withPath.webkitRelativePath
-          : file.name
-      const path = normalizeAssetPath(`${baseDir}/${rel}`)
-      if (!path) {
-        failed.push(file.name)
-        continue
-      }
-      // 导入到被锁资产路径会覆盖 Agent 正在写的文件：跳过并统一告知
-      if (isLockedAssetPath(agentLockedAssetPathsRef.current, path)) {
-        lockedFiles.push(path)
-        continue
-      }
-      try {
-        await putAssetBlob(packageId, path, file)
-        const result = registerAsset(
-          next,
-          packageId,
-          path,
-          file.type || 'application/octet-stream',
-          file.size,
-        )
-        if (!result) {
-          failed.push(file.name)
-          continue
-        }
-        next = result.workspace
-        lastAssetId = result.asset.id
-      } catch {
-        failed.push(file.name)
-      }
-    }
-
-    commitWorkspace({
-      ...next,
-      activeAssetId: lastAssetId ?? next.activeAssetId,
-    })
-
-    if (failed.length > 0 || lockedFiles.length > 0) {
-      const problems: string[] = []
-      if (lockedFiles.length > 0) {
-        problems.push(
-          `以下资产正被 Agent 使用（锁未释放），未导入：\n${lockedFiles.join('\n')}\n等解锁后再试。`,
-        )
-      }
-      if (failed.length > 0) problems.push(`部分文件导入失败：\n${failed.join('\n')}`)
-      void alertDialog(problems.join('\n\n'))
-    }
-  }
-
   const handleGeneratePlaceholderVoice = async (scriptId: string) => {
     const hit = findScript(workspaceRef.current, scriptId)
     if (!hit || !isVoiceMapFile(hit.script.name)) {
@@ -2614,7 +2442,7 @@ export const StageplayWorkspace = forwardRef<
           confirmLabel: '恢复',
         }).then((ok) => {
           if (ok) {
-            resetPanelDock()
+            resetPanelDock(STAGEPLAY_DOCK_KEY)
             resetEditorDock(STAGEPLAY_EDITOR_DOCK_KEY)
           }
         })
@@ -2844,213 +2672,81 @@ export const StageplayWorkspace = forwardRef<
     })
   }, [titleName, packageName, project?.folderName, projectBusy, onChromeInfo])
 
-  const dockPanels: DockPanelSpec[] = [
-    {
-      id: 'explorer',
-      title: '资源管理器',
-      visible: view.explorer,
-      defaultPlacement: 'left' as const,
-      defaultSize: 280,
-      render: (dock) => (
-          <StageplayExplorer
-            project={workspace.packages[0] ?? null}
-            organization={project && workspace.packages[0] ? (workspace.packages[0].explorer ?? emptyOrganization()) : null}
-            readOnly={!workspace.packages[0] || serviceSession.binding?.handle.client.snapshot.role === 'viewer'}
-            activeScriptId={workspace.activeScriptId}
-            activeAssetId={workspace.activeAssetId}
-            newFileMenuRequest={newFileMenuRequest}
-            renameRequest={renameRequest}
-            /*
-             * 逐目标锁：改名/删除源文件会连带搬迁或删除它的派生 `.lang`，
-             * 所以这里用「源锁 + 派生语言锁」的并集；资产删除只看该资产自己的锁。
-             */
-            lockedSourceNames={agentAutoKeyBlockedSources}
-            lockedAssetPaths={agentLockedAssetPaths}
-            onOpenScript={openScript}
-            onOpenAsset={openAsset}
-            onCreate={handleExplorerCreate}
-            onRename={handleShellRename}
-            onDelete={(ids) => {
-              void handleDeleteScripts(ids)
-            }}
-            onOrganize={(next, label) => {
-              void commitOrganization(next).catch((error) =>
-                notify(
-                  error instanceof ServiceError && error.code === 'commit_uncertain' ? `${label}结果待确认` : `${label}未提交`,
-                  { kind: 'error', detail: String(error) },
-                ),
-              )
-            }}
-            onToggleAssets={handleToggleAssets}
-            onDeleteAsset={handleDeleteAsset}
-            onNewAssetFolder={handleNewAssetFolder}
-            onDeleteAssetFolder={handleDeleteAssetFolder}
-            onImportAssets={(packageId, files, targetDir) => {
-              void handleImportAssets(packageId, files, targetDir)
-            }}
-            onGeneratePlaceholderVoice={(scriptId) => {
-              void handleGeneratePlaceholderVoice(scriptId)
-            }}
-            onDropIntoFolder={handleDropIntoFolder}
-            dock={dock}
-          />
-      ),
+  /* 面板声明搬进 stageplay/dockPanels.tsx：这里只把当前状态整理成显式 host。
+     以前面板是这份闭包的一部分，别的宿主拿不到，也就没法用同一套 Layout。 */
+  const dockHost: StageplayDockHost = {
+    view,
+    project: workspace.packages[0] ?? null,
+    readOnly: !workspace.packages[0] || serviceSession.binding?.handle.client.snapshot.role === 'viewer',
+    explorer: {
+      activeScriptId: workspace.activeScriptId,
+      newFileMenuRequest,
+      renameRequest,
+      lockedSourceNames: agentAutoKeyBlockedSources,
+      onOpenScript: openScript,
+      onCreate: handleExplorerCreate,
+      onRename: handleShellRename,
+      onDelete: (ids) => {
+        void handleDeleteScripts(ids)
+      },
+      onOrganize: (next, label) => {
+        void commitOrganization(next).catch((error) =>
+          notify(
+            error instanceof ServiceError && error.code === 'commit_uncertain' ? `${label}结果待确认` : `${label}未提交`,
+            { kind: 'error', detail: String(error) },
+          ),
+        )
+      },
+      onGeneratePlaceholderVoice: (scriptId) => {
+        void handleGeneratePlaceholderVoice(scriptId)
+      },
     },
-    ...pluginPanels.map((panel): DockPanelSpec => {
-      const Panel = panel.component as ComponentType<
-        PanelHostProps & {
-          contextLabel?: string
-          onRunningChange?: (running: boolean) => void
-        }
-      >
-      const isAgent = panel.id === 'agent'
-      return {
-        id: panel.id,
-        title: panel.title,
-        visible: isAgent ? agentOpen : (panel.defaultOpen ?? true),
-        defaultPlacement: panel.placement ?? 'left',
-        defaultSize: panel.defaultSize ?? 360,
-        minSize: panel.minSize ?? 220,
-        maxSize: panel.maxSize,
-        render: (dock) => (
-          <Panel
-            open={isAgent ? agentOpen : true}
-            onClose={() => {
-              if (isAgent) setAgentOpen(false)
-            }}
-            contextLabel={titleName}
-            placement={dock.placement}
-            onTitlePointerDown={dock.onTitlePointerDown}
-            onRedock={dock.onRedock}
-          />
-        ),
-      }
-    }),
-    {
-      id: 'roles',
-      title: '备选角色',
-      visible: view.roles && editingHanshu,
-      defaultPlacement: 'right' as const,
-      defaultSize: 190,
-      minSize: 140,
-      maxSize: 420,
-      render: (dock) => (
-          <aside className="role-panel" aria-label="备选角色栏">
-            <div
-              className="role-panel-header is-draggable"
-              onPointerDown={(event) => {
-                if (
-                  event.target instanceof Element &&
-                  event.target.closest('button, input, label, a, textarea, select')
-                ) {
-                  return
-                }
-                dock.onTitlePointerDown(event)
-              }}
-            >
-              <span
-                className="role-panel-title"
-                title={dock.placement === 'float' ? '拖动标题可停靠到边缘；松手在中间则保持弹层' : '拖动标题可停靠到左、右、上、下，拖到中间变成弹层'}
-              >
-                备选角色
-              </span>
-              {dock.onRedock && (
-                <button
-                  type="button"
-                  className="panel-dock-redock"
-                  title="停靠回上次的边缘"
-                  onClick={dock.onRedock}
-                >
-                  停靠
-                </button>
-              )}
-            </div>
-            <ul className="role-list">
-              {Array.from({ length: SPEAKER_SLOT_COUNT }, (_, index) => (
-                <li key={index} className="role-slot">
-                  <button
-                    type="button"
-                    className="role-index"
-                    title={
-                      roles[index].trim()
-                        ? `${numpadHint(index)} · 插入`
-                        : numpadHint(index)
-                    }
-                    disabled={!roles[index].trim()}
-                    onClick={() => insertRole(index)}
-                  >
-                    {numpadLabel(index)}
-                  </button>
-                  <input
-                    className="role-input"
-                    value={roles[index]}
-                    placeholder="空"
-                    spellCheck={false}
-                    onChange={(event) =>
-                      updateRole(index, event.target.value)
-                    }
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault()
-                        insertRole(index)
-                      }
-                    }}
-                  />
-                </li>
-              ))}
-            </ul>
-          </aside>
-      ),
+    assets: {
+      onTransfer: assetActions.transfer,
+      activeAssetId: workspace.activeAssetId,
+      isLocked: (path) => folderHasLockedAsset(agentLockedAssetPaths, path),
+      onOpen: assetActions.openAsset,
+      onDelete: assetActions.deleteAsset,
+      onNewFolder: assetActions.newFolder,
+      onDeleteFolder: assetActions.deleteFolder,
+      onImport: (packageId, files, targetDir) => {
+        void assetActions.importAssets(packageId, files, targetDir)
+      },
+      onDropIntoFolder: handleDropIntoFolder,
     },
-    {
-      id: 'studio',
-      title: '录音棚',
-      visible: studioOpen,
-      defaultPlacement: 'right' as const,
-      defaultSize: (() => {
-        try {
-          const saved = Number(localStorage.getItem('hanshu.studioWidth'))
-          if (Number.isFinite(saved) && saved >= 280 && saved <= 760) return saved
-        } catch {
-          /* keep the built-in width */
-        }
-        return 420
-      })(),
-      minSize: 280,
-      maxSize: 760,
-      render: (dock) => (
-        <RecordingStudio
-          mode={studioMode}
-          sourceMode={studioSourceMode}
-          selectedKeys={studioSelection}
-          library={
-            editingLocalizable
-              ? (voiceRuntime ?? voiceLibraryRef.current)
-              : null
-          }
-          /*
-            台词取自当前语言的文本映射（和 TTS 合成用的是同一份）：
-            录音的人要照着念的，就是编辑器里显示的那一句。
-          */
-          textFor={(key) => textMapRef.current?.get(key) ?? null}
-          onClose={() => toggleStudio()}
-          onModeChange={setStudioMode}
-          onSourceModeChange={setStudioSourceMode}
-          onClearSelection={() => setStudioSelection([])}
-          onClearVoice={(keys) => voiceOps().deleteVoices(keys)}
-          onImport={handleStudioImport}
-          onReference={handleStudioReference}
-          tts={studioTts}
-          onTitlePointerDown={dock.onTitlePointerDown}
-          onRedock={dock.onRedock}
-        />
-      ),
+    pluginPanels,
+    agentOpen,
+    onCloseAgent: () => setAgentOpen(false),
+    contextLabel: titleName,
+    roles: {
+      values: roles,
+      enabled: editingHanshu,
+      onInsert: insertRole,
+      onChange: updateRole,
     },
-  ]
+    studio: {
+      open: studioOpen,
+      mode: studioMode,
+      sourceMode: studioSourceMode,
+      selectedKeys: studioSelection,
+      librable: editingLocalizable,
+      library: voiceRuntime ?? voiceLibraryRef.current,
+      textFor: (key) => textMapRef.current?.get(key) ?? null,
+      tts: studioTts,
+      onClose: toggleStudio,
+      onModeChange: setStudioMode,
+      onSourceModeChange: setStudioSourceMode,
+      onClearSelection: () => setStudioSelection([]),
+      onClearVoice: (keys) => voiceOps().deleteVoices(keys),
+      onImport: handleStudioImport,
+      onReference: handleStudioReference,
+    },
+  }
+  const dockPanels = stageplayDockPanels(dockHost)
 
   return (
     <div className="stageplay-workspace">
-      <PanelDock panels={dockPanels}>
+      <PanelDock storageKey={STAGEPLAY_DOCK_KEY} panels={dockPanels}>
           <EditorDock
             storageKey={STAGEPLAY_EDITOR_DOCK_KEY}
             pages={openPages.map((page) => ({ id: editorPageKey(page), ...editorPageLabel(page) }))}

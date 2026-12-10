@@ -1,3 +1,4 @@
+import { audiovisualViewFlags } from '../../workspaces/audiovisual/viewFlags'
 import type { MenuContribution, MenuCommand } from './types'
 
 const always = () => true
@@ -36,6 +37,9 @@ export const audiovisualMenuContribution: MenuContribution = {
               return false
             }
           },
+        }),
+        cmd('asset-manager-panel', '资产管理器', {
+          checked: () => audiovisualViewFlags.get().assetManager,
         }),
         cmd('editor-layout', '编辑器布局'),
       ],

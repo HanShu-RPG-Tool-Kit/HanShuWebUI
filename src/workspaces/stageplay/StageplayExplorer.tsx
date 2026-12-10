@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { CategoryExplorer, type CreateAnchor, type ExplorerDockProps } from "../../explorerShell";
 import { ExplorerTreeRow } from "../../explorerShell/ExplorerTreeRow";
-import { endDrag, writeDragPayload, type DragSource } from "../../drag/dragPayload";
+import { endDrag, writeDragPayload } from "../../drag/dragPayload";
 import { assetFileName } from "../../assets/paths";
 import { ExplorerIcon, sourceIconKind } from "../../explorerIcons";
 import type { NewFileType, NewFileTypeId } from "../../newFileTypes";
@@ -11,7 +11,6 @@ import { openProjectUi } from "../../project/projectUi";
 import { notify } from "../../activity";
 import { chooseDialog } from "../../ui/dialogs";
 import { isVoiceMapFile, sourcePathOf, type Project } from "../../workspace";
-import { StageplayAssetsAddon } from "./StageplayAssetsAddon";
 import {
   STAGEPLAY_EXPLORER_CATEGORIES,
   stageplayLooseSources,
@@ -38,7 +37,7 @@ type TypeMenu = {
 };
 
 /**
- * 剧本资源管理器：通用分类壳 + `+剧` 类型菜单 + `assets/` 真实目录附加件。
+ * 剧本资源管理器：通用分类壳与 `+剧` 类型菜单。
  *
  * 与游戏性 / 视听一样，树顶直接是分类，不挂工程名行（工程名在顶栏）。
  * 分类下的文件夹是 `meta/explorer.json` 共享虚拟文件夹；磁盘路径不随文件夹变化。
@@ -48,24 +47,15 @@ export function StageplayExplorer({
   organization,
   readOnly,
   activeScriptId,
-  activeAssetId,
   newFileMenuRequest = 0,
   renameRequest,
   lockedSourceNames,
-  lockedAssetPaths,
   onOpenScript,
-  onOpenAsset,
   onCreate,
   onRename,
   onDelete,
   onOrganize,
-  onToggleAssets,
-  onDeleteAsset,
-  onNewAssetFolder,
-  onDeleteAssetFolder,
-  onImportAssets,
   onGeneratePlaceholderVoice,
-  onDropIntoFolder,
   dock,
 }: {
   project: Project | null;
@@ -73,7 +63,6 @@ export function StageplayExplorer({
   organization: ExplorerOrganization | null;
   readOnly: boolean;
   activeScriptId: string | null;
-  activeAssetId: string | null;
   /** 应用菜单「新建剧本」：值变化即在 `+剧` 旁打开类型菜单（0 = 从未请求） */
   newFileMenuRequest?: number;
   renameRequest: { id: string; seq: number } | null;
@@ -82,29 +71,18 @@ export function StageplayExplorer({
    * 改名/删除源文件会连带搬迁/删除语言资产，所以这些入口按它挡住。
    */
   lockedSourceNames: ReadonlySet<string>;
-  /** Agent 正持锁的资产路径（`.lang` 等）：资产删除入口按它禁用。 */
-  lockedAssetPaths: ReadonlySet<string>;
   onOpenScript: (scriptId: string) => void;
-  onOpenAsset: (assetId: string) => void;
   /** 选类型即创建；folderKey 非空时创建后登记到该共享文件夹。失败原因由工作区提示。 */
   onCreate: (typeId: NewFileTypeId, folderKey: string | null) => void;
   onRename: (scriptId: string, base: string) => string | null;
   onDelete: (scriptIds: string[]) => void;
   onOrganize: (next: ExplorerOrganization, label: string) => void;
-  onToggleAssets: (projectId: string) => void;
-  onDeleteAsset: (assetId: string) => void;
-  onNewAssetFolder: (packageId: string, parentPath: string) => void;
-  onDeleteAssetFolder: (packageId: string, folderPath: string) => void;
-  onImportAssets: (packageId: string, files: FileList | File[], targetDir?: string) => void;
   onGeneratePlaceholderVoice: (scriptId: string) => void;
-  onDropIntoFolder: (targetPackageId: string, targetDir: string, source: DragSource) => void;
   dock: ExplorerDockProps;
 }) {
   const [typeMenu, setTypeMenu] = useState<TypeMenu | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ExplorerContextItem[] } | null>(null);
   const headerButtonRef = useRef<HTMLButtonElement>(null);
-  const importInputRef = useRef<HTMLInputElement>(null);
-  const importDirRef = useRef("assets");
   const handledRequestRef = useRef(newFileMenuRequest);
   const promptingProjectRef = useRef(false);
 
@@ -207,14 +185,6 @@ export function StageplayExplorer({
     setContextMenu({ x: event.clientX, y: event.clientY, items });
   };
 
-  const requestImport = (dir: string) => {
-    importDirRef.current = dir;
-    const input = importInputRef.current;
-    if (!input) return;
-    input.value = "";
-    input.click();
-  };
-
   const createInCategory = (category: string, folderKey: string | null, anchor: CreateAnchor | null) => {
     const types = stageplayTypesForCategory(category);
     if (types.length === 1) onCreate(types[0]!.id, folderKey);
@@ -230,7 +200,6 @@ export function StageplayExplorer({
             hint: "选剧本类型后立即创建，落在对应分类根下",
             action: () => openTypeMenuAt(anchor),
           },
-          { label: "导入资源…", disabled: readOnly, hint: "导入到 assets/", action: () => requestImport("assets") },
         ]
       : [
           { label: "创建工程…", action: () => openProjectUi("create") },
@@ -256,35 +225,30 @@ export function StageplayExplorer({
           showContext={showContext}
         />
       )}
-      <div className="stageplay-explorer-assets">
-        <StageplayAssetsAddon
-          project={project}
-          activeAssetId={activeAssetId}
-          lockedAssetPaths={lockedAssetPaths}
-          onToggleRoot={() => onToggleAssets(project.id)}
-          onOpenAsset={onOpenAsset}
-          onDeleteAsset={onDeleteAsset}
-          onNewAssetFolder={onNewAssetFolder}
-          onDeleteAssetFolder={onDeleteAssetFolder}
-          onImportAssets={onImportAssets}
-          onDropIntoFolder={onDropIntoFolder}
-          onRequestImport={requestImport}
-          showContext={showContext}
-        />
-      </div>
-      <input
-        ref={importInputRef}
-        type="file"
-        multiple
-        hidden
-        onChange={(event) => {
-          const list = event.target.files;
-          if (list?.length) onImportAssets(project.id, list, importDirRef.current);
-          event.target.value = "";
-        }}
-      />
     </>
   ) : null;
+
+  const createButton = (
+    <button
+      ref={headerButtonRef}
+      type="button"
+      className="stageplay-explorer-new"
+      data-newfile-trigger
+      title="新建文件…（选类型后立即创建，可再改名）"
+      disabled={Boolean(project) && readOnly}
+      onClick={(event) => {
+        if (!project) {
+          promptCreateOrImport();
+          return;
+        }
+        // 菜单的"点外部关闭"会跳过触发器，所以开关只能由触发器自己管
+        if (typeMenu && typeMenu.trigger === event.currentTarget) setTypeMenu(null);
+        else openTypeMenuBeside(event.currentTarget);
+      }}
+    >
+      +剧
+    </button>
+  );
 
   return (
     <>
@@ -318,27 +282,7 @@ export function StageplayExplorer({
           rootClass: "stageplay-explorer",
           prepend: emptyProjectHint,
           blankMenuItems,
-          tools: (
-            <button
-              ref={headerButtonRef}
-              type="button"
-              className="stageplay-explorer-new"
-              data-newfile-trigger
-              title="新建文件…（选类型后立即创建，可再改名）"
-              disabled={Boolean(project) && readOnly}
-              onClick={(event) => {
-                if (!project) {
-                  promptCreateOrImport();
-                  return;
-                }
-                // 菜单的"点外部关闭"会跳过触发器，所以开关只能由触发器自己管
-                if (typeMenu && typeMenu.trigger === event.currentTarget) setTypeMenu(null);
-                else openTypeMenuBeside(event.currentTarget);
-              }}
-            >
-              +剧
-            </button>
-          ),
+          tools: createButton,
         }}
         dock={dock}
       />
