@@ -29,6 +29,11 @@ import {
   type EditorPage,
 } from './stageplay/EditorTabs'
 import { SecondaryDockPage } from './stageplay/SecondaryDockPage'
+import {
+  folderHasLockedAsset,
+  isLockedAssetPath,
+  splitAgentLockPaths,
+} from './stageplay/agentLockTargets'
 
 /** 剧本自己的停靠布局。历史默认键，别的视图不要复用。 */
 const STAGEPLAY_DOCK_KEY = 'hanshu.panelDock'
@@ -97,10 +102,8 @@ import {
   isMarkdownFile,
   editorLanguageForFile,
   normalizeResourceName,
-  ALLOWED_EXTENSIONS_LABEL,
   MANUAL_FILE_EXTENSIONS_LABEL,
   isManualFileName,
-  isStageplayExplorerSource,
   registerAsset,
   removeAssetMeta,
   saveWorkspace,
@@ -117,7 +120,6 @@ import {
   getProjectSession,
 } from '../project/projectSession'
 import {
-  flushProjectEditors,
   registerProjectEditorFlush,
 } from '../project/editorFlush'
 import {
@@ -127,47 +129,30 @@ import {
   parseVoiceRefContent,
 } from '../i18n/voiceMap'
 import { createVoiceOps, type VoiceOps } from '../i18n/voiceOps'
-import { voiceRootDir } from '../i18n/localeLayout'
-import { buildResourcePackZip } from '../export/resourcePack'
-import { buildProjectPackZip } from '../export/projectPack'
+import { normalizeSourcePath, voiceRootDir } from '../i18n/localeLayout'
 import { assetFileName } from '../assets/paths'
 import { moveScriptToPackage, renameScriptAssets } from '../workspaceMove'
 import {
+  assetCacheEpoch,
   deleteAssetBlob,
   getAssetBlob,
   putAssetBlob,
 } from '../assets/idb'
-import type { AgentHost, AgentOpResult, LangEntry } from '../agent/tools'
+import { createStageplayFileBridge } from './stageplay/fileBridge'
+import { registerWorkspaceFileBridge, type WorkspaceFileBridge } from '../project/projectHost'
 import {
-  COMMON_LOCALES,
-  findLocale,
   isValidLocaleTag,
-  resolveLocale,
-  resolveLocaleTag,
 } from '../i18n/locales'
 import {
-  activeFilePathOf,
-  applyTextEdit,
-  collectSourceKeys,
   deleteSourceAssets,
-  langAssetPathFor,
   listLocalesOf,
-  paginateSource,
-  parseSourceText,
-  readLangAsset,
-  sourceKindOf,
-  unparseSourceText,
-  validateSourceContent,
-  voiceStatusOf,
   writeLangAsset,
-} from '../agent/agentOps'
+} from '../i18n/langAssets'
 import { MarkdownPreview } from '../MarkdownPreview'
 import { HscPreview } from '../HscPreview'
 import { AssetPreview } from '../AssetPreview'
-import {
-  AgentDiffModal,
-  type AgentDiffSnapshot,
-} from '../AgentDiffModal'
+import { activateBuiltinPlugins, pluginLoader } from '../app/pluginLoader'
+import type { PanelContribution } from '../plugin-sdk'
 import {
   type BoundProject,
   removeSourceFromDisk,
@@ -187,10 +172,10 @@ import { TextEditBox } from '../TextEditBox'
 import {
   TextMap,
   TEXT_ASSET_MIME,
-  stringifyTextFile,
   textAssetPath,
 } from '../i18n/textMap'
 import { createTextSink } from '../i18n/textSink'
+import { writeLangDraft } from '../i18n/langDraft'
 import {
   createVoiceLibrary,
   type VoiceLibrary,
@@ -282,6 +267,9 @@ export const StageplayWorkspace = forwardRef<
   const tabsHydratedRef = useRef(false)
   const [project, setProject] = useState<BoundProject | null>(null)
   const [projectBusy, setProjectBusy] = useState(false)
+  /** 保存事务是否进行中：Agent Run 的启动闸门要读最新值（闭包里的 state 会是旧值） */
+  const projectBusyRef = useRef(projectBusy)
+  projectBusyRef.current = projectBusy
   const active = useMemo(
     () => findScript(workspace, workspace.activeScriptId),
     [workspace],
@@ -315,8 +303,12 @@ export const StageplayWorkspace = forwardRef<
   const setAgentOpen = (next: boolean | ((open: boolean) => boolean)) => {
     assignViewFlag(scriptViewFlags, 'agent', next)
   }
-  const [agentDiffs, setAgentDiffs] = useState<AgentDiffSnapshot[]>([])
-  const [diffOpen, setDiffOpen] = useState(false)
+
+  /** Agent 运行时由插件自行管理；工作区只接收「Run 活跃」与「锁定路径」两个信号 */
+  const [agentRunning, setAgentRunning] = useState(false)
+  const [agentLockedPaths, setAgentLockedPaths] = useState<readonly string[]>([])
+  /** 当前工作区的插件面板贡献点（经 loader 获取，不 import 插件组件） */
+  const [pluginPanels, setPluginPanels] = useState<PanelContribution[]>([])
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null)
   const rolesRef = useRef(roles)
   const valueRef = useRef(value)
@@ -330,7 +322,24 @@ export const StageplayWorkspace = forwardRef<
    * 所以写入前一律核对归属（见 `persistActiveContent`），不一致就拒写。
    */
   const bufferOwnerRef = useRef<string | null>(workspace.activeScriptId)
+  /**
+   * 自动成键抑制集合（源文件锁 + 派生 `.lang` 锁所属的源文件）。
+   * 供 `bindText` 的 `canAutoKey` 在成键防抖回调里读**最新**值 —— 那个回调
+   * 只在挂载时创建一次，不能闭包捕获渲染期的 Set。
+   */
+  const agentLockedSourceNamesRef = useRef<ReadonlySet<string>>(new Set())
+  /** 原始锁路径里的资产路径（`.lang` 等），供译文编辑浮层在锁期间拒绝编辑 */
+  const agentLockedAssetPathsRef = useRef<ReadonlySet<string>>(new Set())
+  /**
+   * 程序化写入（agent）后的正文快照：正文仍等于它时不做自动成键。
+   * 这是内容级抑制 —— 解锁 / 编辑器重挂载 / 刷新都不会把 agent 刚写出的正文再成键一遍。
+   */
+  const agentWrittenContentRef = useRef<Map<string, string>>(new Map())
+  /** 平台文件通道（插件通过它读写本工作区的工程文本） */
+  const projectHostBridgeRef = useRef<WorkspaceFileBridge | null>(null)
   const projectRef = useRef(project)
+  /** 最新界面语言：bridge / 插件宿主通过 ref 读取，避免重建 */
+  const localeRef = useRef('')
   rolesRef.current = roles
   valueRef.current = value
   workspaceRef.current = workspace
@@ -370,6 +379,29 @@ export const StageplayWorkspace = forwardRef<
   const packageName = viewingAsset
     ? activeAssetHit!.pkg.name
     : (active?.pkg.name ?? '')
+  /**
+   * Agent 锁涉及的文件（文档 D2：「锁只对被锁的文件生效」）。
+   *
+   * - `agentLockedSourceNames`：**源文件锁**（`lock_source`），只让源编辑器只读；
+   * - `agentLockedAssetPaths`：**语言/资产锁**（`lock_lang` 的 `.lang` 等），只让该资产只读；
+   * - `agentAutoKeyBlockedSources`：自动成键抑制集合 = 源文件锁 + 派生 `.lang` 锁所属的源文件
+   *   （lang 锁期间源文件仍可编辑正文，但不能再自动成键）。
+   *
+   * 拆分口径与反解布局都在 `stageplay/agentLockTargets.ts`（纯函数，有单测）。
+   */
+  const agentLockTargets = splitAgentLockPaths(
+    agentLockedPaths,
+    (candidate) => findScriptByName(workspaceRef.current, candidate)?.script.name ?? null,
+  )
+  const agentLockedSourceNames = agentLockTargets.sourceNames
+  const agentLockedAssetPaths = agentLockTargets.assetPaths
+  const agentAutoKeyBlockedSources = agentLockTargets.autoKeyBlockedSources
+  agentLockedSourceNamesRef.current = agentAutoKeyBlockedSources
+  agentLockedAssetPathsRef.current = agentLockedAssetPaths
+  /** 当前打开的**源文件**被源锁命中 → 编辑器只读（语言锁不锁源正文） */
+  const agentWritingFile = agentLockedSourceNames.has(titleName)
+  /** 当前打开的资产被锁（`.lang` 的只读靠 lang 锁，不靠源文件锁） */
+  const agentLockedViewingAsset = viewingAsset && isLockedAssetPath(agentLockedAssetPaths, titleName)
   const SourceEditor=editorLanguageForFile(titleName)==='javascript'?JavaScriptEditor:Editor
   const editingMarkdown = !viewingAsset && isMarkdownFile(titleName)
   const editingHanshu = !viewingAsset && isHanshuFile(titleName)
@@ -436,7 +468,11 @@ export const StageplayWorkspace = forwardRef<
    */
   const flushEditorInto = (base: Workspace): Workspace => {
     const id = bufferOwnerRef.current
-    if (!id || !findScript(base, id)) return base
+    if (!id) return base
+    const hit = findScript(base, id)
+    if (!hit) return base
+    // P4：正文没变时不要 commit —— updateScriptContent 会刷新 updatedAt，造成无变更的“更新时间”跳变
+    if (hit.script.content === valueRef.current) return base
     return updateScriptContent(base, id, valueRef.current)
   }
 
@@ -454,6 +490,7 @@ export const StageplayWorkspace = forwardRef<
   }, [])
 
   const [locale, setLocale] = useState(loadLocale)
+  localeRef.current = locale
   const [langEdit, setLangEdit] = useState<{
     id: number
     request: TextEditRequest
@@ -493,6 +530,25 @@ export const StageplayWorkspace = forwardRef<
   /** 当前语言文本资产的原始内容（TextSink.read 是同步接口，所以要用缓存兜住） */
   const textCacheRef = useRef<string | null>(null)
   const textBindingRef = useRef<TextBinding | null>(null)
+  /**
+   * 当前正在编辑的**语言文本**（`.lang`）是否被 Agent 锁住。
+   *
+   * 译文编辑浮层是自绘 UI，不受 Monaco `readOnly` 约束；锁期间必须在这里拒绝，
+   * 否则用户仍能改译文，产生与 agent 写入冲突的草稿（「语言文件看 lang 锁」）。
+   */
+  const rejectLockedLangEdit = (): boolean => {
+    const langPath = textMapRef.current?.fileName
+    if (
+      !langPath ||
+      !agentLockedAssetPathsRef.current.has(normalizeSourcePath(langPath))
+    ) {
+      return false
+    }
+    void alertDialog(
+      '这篇语言文本正被 Agent 修改（锁未释放），暂时不能改译文；等这一轮结束或 Agent 释放锁后再编辑。',
+    )
+    return true
+  }
   const langEditSeqRef = useRef(0)
   const voiceLibraryRef = useRef<VoiceLibrary | null>(null)
   /** 音频映射管理的渲染态镜像（ref 给编辑器用，state 给弹窗用） */
@@ -592,6 +648,10 @@ export const StageplayWorkspace = forwardRef<
   const handleSaveTextAsset = async (content: string) => {
     const hit = activeAssetHit
     if (!hit) return
+    if (agentRunning) {
+      void alertDialog('Agent 运行中，暂不可保存。等这一轮结束（或点停止）再保存。')
+      return
+    }
     const { pkg, asset } = hit
     const mime = asset.mime || TEXT_ASSET_MIME
     const blob = new Blob([content], { type: mime })
@@ -599,6 +659,9 @@ export const StageplayWorkspace = forwardRef<
     const mirror = async () => {
     if (projectRef.current?.handle.client !== sourceClient) throw new Error('工程已切换，原语言草稿保留在原工程')
     await putAssetBlob(pkg.id, asset.path, blob)
+    // putAssetBlob 会提升 IDB 缓存 epoch；同步到 client.assetEpochs，避免保存前把
+    // 「镜像刚写进去」误判成别的端改过资源（P0 假 dirty）。
+    sourceClient?.assetEpochs.set(asset.path, assetCacheEpoch(pkg.id, asset.path))
     if (projectRef.current?.handle.client !== sourceClient) throw new Error('工程已切换，原语言草稿保留在原工程')
     const result = registerAsset(
       workspaceRef.current,
@@ -682,6 +745,8 @@ export const StageplayWorkspace = forwardRef<
 
       const migrated = new Blob([legacy.content], { type: TEXT_ASSET_MIME })
       await putAssetBlob(hit.pkg.id, fileName, migrated)
+      // 镜像提升的缓存 epoch 要同步到 client，避免保存前把镜像写入误判成远端改动（P0）
+      sourceClient?.assetEpochs.set(fileName, assetCacheEpoch(hit.pkg.id, fileName))
       const withAsset = registerAsset(
         base,
         hit.pkg.id,
@@ -708,6 +773,8 @@ export const StageplayWorkspace = forwardRef<
         const blob = new Blob([content], { type: TEXT_ASSET_MIME })
         return putAssetBlob(hit.pkg.id, fileName, blob).then(() => {
           if (projectRef.current?.handle.client !== sourceClient) throw new Error('工程已切换，原语言草稿保留在原工程')
+          // 手改语言文本的镜像同样提升缓存 epoch：同步 client.assetEpochs（P0 假 dirty）
+          sourceClient?.assetEpochs.set(fileName, assetCacheEpoch(hit.pkg.id, fileName))
           const result = registerAsset(
             workspaceRef.current,
             hit.pkg.id,
@@ -1104,7 +1171,7 @@ export const StageplayWorkspace = forwardRef<
     })
 
   /**
-   * `assets/` 的写操作住在 `stageplay/assetActions.ts`：这里只注入工作区投影、工程句柄与
+   * `assets/` 的写操作住在 `assetManager/assetActions.ts`：这里只注入工作区投影、工程句柄与
    * 配音资产连带删除，面板拿到的是一份能力对象。每次渲染重建闭包，和原先的内联写法一致。
    */
   const assetActions = createAssetActions({
@@ -1112,6 +1179,7 @@ export const StageplayWorkspace = forwardRef<
     projectRef,
     commitWorkspace,
     flushEditorInto,
+    isLocked: (path) => folderHasLockedAsset(agentLockedAssetPathsRef.current, path),
     // 配音库与文本绑定跟着资产集合走：删掉一份音频，录音棚的列表要立刻反映
     onAssetsChanged: () => {
       voiceLibraryRef.current?.notifyAssetsChanged()
@@ -1708,8 +1776,6 @@ export const StageplayWorkspace = forwardRef<
     const text = hit?.script.content ?? ''
     loadEditorContent(hit?.script.id ?? null, text, hit?.script.updatedAt ?? null)
     setDiskSavedAt(nowStamp())
-    setAgentDiffs([])
-    setDiffOpen(false)
     if (hit && isHanshuFile(hit.script.name)) {
       syncRolesFromText(text)
     } else {
@@ -1760,6 +1826,9 @@ export const StageplayWorkspace = forwardRef<
       setProject(saved)
       setBoundProject(saved)
       setDiskSavedAt(Date.now())
+      // 已提交到服务端：插件侧草稿视为已保存（清掉本地镜像与「有未保存改动」标记）。
+      // 会话归档由 agent 插件订阅 onSaved 自行完成（本工作区不接触运行时）。
+      projectHostBridgeRef.current?.notifySaved()
     } finally {
       setProjectBusy(false)
     }
@@ -1786,6 +1855,11 @@ export const StageplayWorkspace = forwardRef<
   }
 
   const persistNow = () => {
+    // 文档 §7：Run 活跃 → 保存按钮、快捷键、自动保存全部禁用
+    if (agentRunning) {
+      void alertDialog('Agent 运行中，暂不可保存。等这一轮结束（或点停止）再保存。')
+      return
+    }
     const text = valueRef.current
     // 落点用正文的归属：Ctrl+S 保存的是"你正在看的那份"，它属于谁就写给谁
     const id = bufferOwnerRef.current ?? activeIdRef.current
@@ -2104,6 +2178,10 @@ export const StageplayWorkspace = forwardRef<
   const handleShellRename = (scriptId: string, base: string): string | null => {
     const hit = findScript(workspaceRef.current, scriptId)
     if (!hit) return '文件不存在'
+    // 改名会连带搬迁该文件的 `.lang` / 配音，agent 持锁期间一律不让改
+    if (agentAutoKeyBlockedSources.has(hit.script.name)) {
+      return '该资源正被 Agent 使用（锁未释放），暂不能改名；等解锁后再试。'
+    }
     if (!isManualFileName(hit.script.name)) return '语言表和配音映射跟着剧本名走，不能单独改名'
     const ext = getExtension(hit.script.name)
     const type =
@@ -2209,11 +2287,24 @@ export const StageplayWorkspace = forwardRef<
       return hit ? [hit] : []
     })
     if (!hits.length) return
-    const message = hits.length === 1
-      ? `删除「${hits[0]!.script.name}」及其各语言的译文 / 配音？`
-      : `删除 ${hits.length} 个剧本资源及其各语言的译文 / 配音？`
+    // 删除会连带删掉该文件的 `.lang` / 配音：源锁或任一派生语言锁都挡住；
+    // 其余（未锁）资源照常删，不做整次静默失败。
+    const locked = hits.filter((hit) => agentAutoKeyBlockedSources.has(hit.script.name))
+    if (locked.length > 0) {
+      notify(
+        `以下资源正被 Agent 使用（锁未释放），暂不能删除：${locked
+          .map((hit) => hit.script.name)
+          .join('、')}；等解锁后再试。`,
+        { kind: 'error' },
+      )
+    }
+    const deletable = hits.filter((hit) => !agentAutoKeyBlockedSources.has(hit.script.name))
+    if (!deletable.length) return
+    const message = deletable.length === 1
+      ? `删除「${deletable[0]!.script.name}」及其各语言的译文 / 配音？`
+      : `删除 ${deletable.length} 个剧本资源及其各语言的译文 / 配音？`
     if (!(await confirmDialog({ message, danger: true }))) return
-    for (const hit of hits) {
+    for (const hit of deletable) {
       if (!(await deleteScriptWithAssets(hit.script.id))) break
     }
   }
@@ -2382,36 +2473,6 @@ export const StageplayWorkspace = forwardRef<
     }
   }
 
-  const pushAgentDiff = (snap: AgentDiffSnapshot) => {
-    setAgentDiffs((prev) => {
-      const idx = prev.findIndex((item) => item.fileName === snap.fileName)
-      if (idx < 0) return [...prev, snap]
-      // 同一文件多次写入：保留最初 before，只更新 after
-      const next = [...prev]
-      const old = next[idx]
-      next[idx] = {
-        ...old,
-        after: snap.after,
-        created: old.created || snap.created,
-      }
-      return next
-    })
-    setDiffOpen(true)
-  }
-
-  const removeAgentDiffAt = (index: number) => {
-    setAgentDiffs((prev) => {
-      const next = prev.filter((_, i) => i !== index)
-      if (next.length === 0) setDiffOpen(false)
-      return next
-    })
-  }
-
-  const clearAgentDiffs = () => {
-    setAgentDiffs([])
-    setDiffOpen(false)
-  }
-
   /** 静默删除剧本（用于撤销 Agent 新建，不弹 confirm） */
   const removeScriptSilent = (scriptId: string) => {
     const nextPackages = workspaceRef.current.packages.map((pkg) => ({
@@ -2442,85 +2503,6 @@ export const StageplayWorkspace = forwardRef<
     }
   }
 
-  const restoreFileContent = (fileName: string, content: string) => {
-    const hit = findScriptByName(workspaceRef.current, fileName)
-    if (!hit) return false
-    const next = updateScriptContent(
-      workspaceRef.current,
-      hit.script.id,
-      content,
-    )
-    commitWorkspace(next)
-    if (hit.script.id === bufferOwnerRef.current) {
-      loadEditorContent(hit.script.id, content)
-    }
-    return true
-  }
-
-  const currentContentOf = (fileName: string) => {
-    const hit = findScriptByName(workspaceRef.current, fileName)
-    if (!hit) return null
-    // "当前打开的文件以编辑器内容为准" —— 判据是**正文的归属**，不是活动 id
-    if (hit.script.id === bufferOwnerRef.current) return valueRef.current
-    return hit.script.content
-  }
-
-  const undoAgentDiff = async (index: number) => {
-    const snap = agentDiffs[index]
-    if (!snap) return
-
-    const current = currentContentOf(snap.fileName)
-    if (
-      current != null &&
-      current !== snap.after &&
-      current !== snap.before &&
-      !(await confirmDialog(`「${snap.fileName}」在 Agent 写入后又有改动，仍要撤销到修改前？`))
-    ) {
-      return
-    }
-
-    if (snap.created) {
-      const hit = findScriptByName(workspaceRef.current, snap.fileName)
-      if (hit) removeScriptSilent(hit.script.id)
-    } else {
-      restoreFileContent(snap.fileName, snap.before)
-    }
-    removeAgentDiffAt(index)
-  }
-
-  const acceptAgentDiff = (index: number) => {
-    removeAgentDiffAt(index)
-  }
-
-  const undoAllAgentDiffs = async () => {
-    if (agentDiffs.length === 0) return
-    if (!(await confirmDialog(`撤销全部 ${agentDiffs.length} 处 Agent 修改？`))) return
-
-    // 从后往前，避免索引错位；新建删除与内容恢复互不依赖顺序
-    for (let i = agentDiffs.length - 1; i >= 0; i -= 1) {
-      const snap = agentDiffs[i]
-      if (snap.created) {
-        const hit = findScriptByName(workspaceRef.current, snap.fileName)
-        if (hit) removeScriptSilent(hit.script.id)
-      } else {
-        restoreFileContent(snap.fileName, snap.before)
-      }
-    }
-    clearAgentDiffs()
-  }
-
-  const acceptAllAgentDiffs = () => {
-    clearAgentDiffs()
-  }
-
-  const getEditorSelection = () => {
-    const ed = editorRef.current
-    const model = ed?.getModel()
-    const sel = ed?.getSelection()
-    if (!ed || !model || !sel || sel.isEmpty()) return ''
-    return model.getValueInRange(sel)
-  }
-
   /** Agent 写入已有文件：并回编辑器、记 diff；工程历史由 S 在提交成功时记录。 */
   const applyAgentFileWrite = (
     scriptId: string,
@@ -2531,11 +2513,14 @@ export const StageplayWorkspace = forwardRef<
     // "编辑器里这份正文就是它" —— 判据是正文归属
     const inEditor = hit.script.id === bufferOwnerRef.current
     const before = inEditor ? valueRef.current : hit.script.content
+    // P4：内容相同 → 不 commit、不记 diff（updatedAt 不跳变；P7 据此报 changed:false）
+    if (before === content) return { file: hit.script.name }
     commitWorkspace(updateScriptContent(workspaceRef.current, scriptId, content))
     if (inEditor) {
       loadEditorContent(scriptId, content)
     }
-    pushAgentDiff({ fileName: hit.script.name, before, after: content })
+    // 内容级成键抑制：这份正文是程序化写入的，用户没改之前不要自动成键
+    agentWrittenContentRef.current.set(hit.script.name, content)
     return { file: hit.script.name }
   }
 
@@ -2548,564 +2533,112 @@ export const StageplayWorkspace = forwardRef<
       : hit.script.content
   }
 
-  /** 语言工具的目标：源文件 + 语言 → 所属包、资产路径与当前译文表 */
-  const langTargetOf = async (sourceName: string, localeArg?: string) => {
-    const hit = findScriptByName(workspaceRef.current, sourceName)
-    if (!hit) return null
-    const lang = localeArg?.trim() || locale
-    const path = langAssetPathFor(hit.script.name, lang)
-    const map = await readLangAsset(hit.pkg.id, path)
-    return { hit, lang, path, map }
-  }
-
-  /** Agent 写源文件名前的校验：`.lang` 不当普通文件写（走 write_lang） */
-  const normalizeAgentSource = (
-    raw: string,
-  ): { name: string } | { error: AgentOpResult } => {
-    const normalized = normalizeResourceName(raw)
-    if (!normalized) {
-      return {
-        error: {
-          ok: false,
-          error: `文件名无效，后缀须为 ${ALLOWED_EXTENSIONS_LABEL}`,
-        },
-      }
-    }
-    if (normalized.toLowerCase().endsWith('.lang')) {
-      return {
-        error: {
-          ok: false,
-          error: '语言文本不能当普通文件写',
-          hint: '用 list_lang_keys 看键、用 write_lang 写译文（键来自正文）',
-        },
-      }
-    }
-    return { name: normalized }
+  /**
+   * staged 草稿的路径查找：事务 key 可能是 `handle.resolve()` 之后的工程内路径，
+   * 而工具与资产接口拿到的是包内相对路径（`assets/…`），两种都要认。
+   */
+  const stagedLangText = (path: string): string | undefined => {
+    const project = projectRef.current
+    const client = project?.handle.client
+    if (!client) return undefined
+    const direct = client.transactions.stagedText(path)
+    if (direct !== undefined) return direct
+    if (!project) return undefined
+    const resolved = project.handle.resolve(path)
+    return resolved === path ? undefined : client.transactions.stagedText(resolved)
   }
 
   /**
-   * 解析 agent 传来的 locale —— **工程优先**：工程里已有就沿用，其次按语言表规范化
-   * （`en` → `en_us`、`ja` → `ja_jp`），最后才落地为自定义标签。
-   * 裸语言码对应多个地区且都不常用（`de` → `de_de` / `de_at`）时不猜，回报候选。
+   * 语言文本写入 = **本地草稿**（D1）：stageWrite 草稿 + IndexedDB 镜像，不再写 S。
+   * 返回 `ok:true` 只表示草稿已写；未绑定工程时额外标 `localOnly`（没有工程文件可保存）。
    */
-  const resolveAgentLocale = (
-    raw?: string,
-  ): { locale: string; note?: string } | { error: AgentOpResult } => {
-    const requested = (raw ?? '').trim() || locale
-    const projectLocales = listLocalesOf(workspaceRef.current).map(
-      (item) => item.locale,
-    )
-    const exact = projectLocales.find(
-      (item) => item.toLowerCase() === requested.toLowerCase(),
-    )
-    if (exact) return { locale: exact }
-
-    const resolved = resolveLocaleTag(requested)
-    if (!resolved.tag) {
-      return {
-        error: {
-          ok: false,
-          error: `语言标签无效：${requested}`,
-          hint: '用「语言_地区」的小写下划线形式，如 zh_cn / en_us / ja_jp',
-        },
-      }
-    }
-
-    if (resolved.ambiguous) {
-      return {
-        error: {
-          ok: false,
-          error: `语言标签不够明确：${requested}`,
-          candidates: resolved.ambiguous,
-          hint: '请从候选中挑一个明确的标签重试',
-        },
-      }
-    }
-
-    // 工程里已有等价标签（工程是 en_us、请求是 en）→ 一律以工程为准
-    const equivalent = projectLocales.find(
-      (item) => item.toLowerCase() === resolved.tag.toLowerCase(),
-    )
-    if (equivalent) {
-      return { locale: equivalent, note: `${requested} → ${equivalent}（工程已有）` }
-    }
-    return { locale: resolved.tag, note: resolved.note }
+  const stageLangWrite = async (
+    pkgId: string,
+    path: string,
+    map: Record<string, string>,
+    options?: { allowUnwritable?: boolean },
+  ): Promise<
+    | { ok: true; localOnly: boolean; draft: true; saved: false; version: null }
+    | { ok: false; error: string }
+  > => {
+    const project = projectRef.current
+    const client = project?.handle.client ?? null
+    return writeLangDraft({
+      client:
+        client && project
+          ? {
+              writable: client.writable,
+              online: client.online,
+              resolvePath: (candidate) => project.handle.resolve(candidate),
+              transactions: client.transactions,
+              assetEpochs: client.assetEpochs,
+            }
+          : null,
+      path,
+      map,
+      ...(options?.allowUnwritable ? { allowUnwritable: true } : {}),
+      mirror: async () => {
+        const workspace = await writeLangAsset(workspaceRef.current, pkgId, path, map)
+        if (projectRef.current?.handle.client !== client) {
+          throw new Error('project switched; the language draft stayed in the previous project')
+        }
+        commitWorkspace(workspace)
+      },
+      cacheEpoch: () => assetCacheEpoch(pkgId, path),
+    })
   }
 
-  const agentHost: AgentHost = {
-    listSources: (packageName) => {
-      const filter = packageName?.trim().toLowerCase()
-      const files = workspaceRef.current.packages
-        .filter((pkg) => !filter || pkg.name.toLowerCase() === filter)
-        .flatMap((pkg) =>
-          pkg.scripts.map((script) => ({
-            package: pkg.name,
-            source: script.name,
-            kind: sourceKindOf(script.name, script.srcKind),
-            bytes: script.content.length,
-            updatedAt: script.updatedAt,
-          })),
-        )
-      return { ok: true, files, count: files.length }
-    },
-    readSource: (source, offset, limit) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const content = agentSourceContent(hit.script.id) ?? hit.script.content
-      const page = paginateSource(content, offset, limit)
-      return {
-        ok: true,
-        source: hit.script.name,
-        kind: sourceKindOf(hit.script.name, hit.script.srcKind),
-        version: hit.script.updatedAt,
-        ...page,
-      }
-    },
-    createSource: (source, content) => {
-      const checked = normalizeAgentSource(source)
-      if ('error' in checked) return checked.error
-      if (!isStageplayExplorerSource({ name: checked.name })) {
-        return {
-          ok: false,
-          error: `剧本工作区不能新建「${checked.name}」`,
-          hint: '脚本与游戏性类型请到游戏性工作区创建；此处只建 .hs / .char / meta 资料',
-        }
-      }
-      if (findScriptByName(workspaceRef.current, checked.name)) {
-        return {
-          ok: false,
-          error: `文件已存在：${checked.name}`,
-          hint: '覆盖用 write_source，局部修改用 edit_source；不要靠改名字新建来"试一下"',
-        }
-      }
-      const pkgId =
-        findScript(workspaceRef.current, activeIdRef.current)?.pkg.id ??
-        workspaceRef.current.packages[0]?.id
-      if (!pkgId) return { ok: false, error: '没有可用的包' }
+  const agentScope = project?.manifest.id ?? workspace.packages[0]?.id ?? 'local'
 
-      let base = flushEditorInto(workspaceRef.current)
-      const script = createScript(checked.name, content)
-      // 新建**不切换**当前打开的文件：agent 造文件不该动用户正在看的东西
-      commitWorkspace({
-        packages: base.packages.map((pkg) =>
-          pkg.id === pkgId
-            ? { ...pkg, collapsed: false, scripts: [...pkg.scripts, script] }
-            : pkg,
-        ),
-        activeScriptId: base.activeScriptId,
-        activeAssetId: base.activeAssetId,
-      })
-      pushAgentDiff({
-        fileName: checked.name,
-        before: '',
-        after: content,
-        created: true,
-      })
-      return { ok: true, source: checked.name, created: true, activeUnchanged: true }
-    },
-    writeSource: (source, content, expectedVersion) => {
-      const checked = normalizeAgentSource(source)
-      if ('error' in checked) return checked.error
-
-      const existing = findScriptByName(workspaceRef.current, checked.name)
-      if (!existing) {
-        return {
-          ok: false,
-          error: `文件不存在：${checked.name}`,
-          hint: '新建请用 create_source；write_source 只覆盖已有文件',
-        }
-      }
-      if (
-        expectedVersion != null &&
-        existing.script.updatedAt !== expectedVersion
-      ) {
-        return {
-          ok: false,
-          error: '文件已被改动，写入被拒绝',
-          hint: '重新 read_source 拿到新的 version 再写',
-        }
-      }
-      const written = applyAgentFileWrite(
-        existing.script.id,
-        content,
-      )
-      if (!written) return { ok: false, error: '写入失败' }
-      return { ok: true, source: written.file, created: false, changed: true }
-    },
-    editSource: (source, oldText, newText, replaceAll) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const content = agentSourceContent(hit.script.id) ?? hit.script.content
-      const edited = applyTextEdit(content, oldText, newText, replaceAll)
-      if (!edited.ok) return { ok: false, error: edited.error }
-      const written = applyAgentFileWrite(
-        hit.script.id,
-        edited.content,
-      )
-      if (!written) return { ok: false, error: '写入失败' }
-      return { ok: true, source: written.file, changed: true, replaced: edited.count }
-    },
-    renameSource: async (source, newSource) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const normalized = normalizeResourceName(newSource)
-      if (!normalized || !isManualFileName(normalized)) {
-        return {
-          ok: false,
-          error: `新文件名无效，后缀须为 ${MANUAL_FILE_EXTENSIONS_LABEL}`,
-        }
-      }
-      const result = await applyScriptRename(hit.script.id, normalized)
-      if (!result.ok) return { ok: false, error: result.error }
-      return {
-        ok: true,
-        source: normalized,
-        previous: hit.script.name,
-        movedFiles: result.moves,
-      }
-    },
-    deleteSource: async (source) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `文件不存在：${source}` }
-      const deleted = await deleteScriptWithAssets(hit.script.id)
-      if (!deleted) return { ok: false, error: '删除失败' }
-      return {
-        ok: true,
-        source: hit.script.name,
-        removedAssets: deleted.removedAssets,
-      }
-    },
-    validateSource: (source) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const content = agentSourceContent(hit.script.id) ?? hit.script.content
-      const result = validateSourceContent(hit.script.name, content, {
-        foreignInjects: indexForeignHsInjects(
-          workspaceRef.current,
-          hit.script.name,
-        ),
-      })
-      return {
-        ok: result.diagnostics.length === 0 && !result.compileError,
-        source: hit.script.name,
-        diagnostics: result.diagnostics,
-        compileError: result.compileError,
-      }
-    },
-    getActiveFilePath: () => {
-      const active = activeFilePathOf(workspaceRef.current, activeIdRef.current)
-      if (!active) return { ok: false, error: '当前没有打开的文件' }
-      return {
-        ok: true,
-        source: active.name,
-        kind: active.kind,
-        path: active.path,
-        hint: 'path 只用于理解结构；工具参数仍只写逻辑名 source',
-      }
-    },
-    listLocales: () => ({
-      ok: true,
-      active: locale,
-      locales: listLocalesOf(workspaceRef.current).map((item) => {
-        const entry = resolveLocale(item.locale)
-        return {
-          ...item,
-          label: entry.nativeName,
-          chineseName: entry.chineseName,
-          inTable: Boolean(findLocale(item.locale)),
-        }
-      }),
-      /** 新语言请从这些规范标签里挑，别再自己拼 */
-      suggestions: COMMON_LOCALES.map((entry) => ({
-        locale: entry.tag,
-        label: entry.nativeName,
-      })),
-    }),
-    listLangKeys: async (source, localeArg, offset, limit) => {
-      const resolved = resolveAgentLocale(localeArg)
-      if ('error' in resolved) return resolved.error
-      const target = await langTargetOf(source, resolved.locale)
-      if (!target) return { ok: false, error: `未找到文件：${source}` }
-      const content =
-        agentSourceContent(target.hit.script.id) ?? target.hit.script.content
-      const keys = collectSourceKeys(content, target.hit.script.name)
-      const start = Math.max(1, Math.floor(offset ?? 1) || 1)
-      const count = Math.min(Math.max(1, Math.floor(limit ?? 200) || 200), 1000)
-      const page = keys.slice(start - 1, start - 1 + count)
-      const entries = page.map((item) => ({
-        key: item.key,
-        line: item.line,
-        text: target.map[item.key] ?? '',
-        translated: item.key in target.map,
-      }))
-      return {
-        ok: true,
-        source: target.hit.script.name,
-        locale: target.lang,
-        path: target.path,
-        total: keys.length,
-        missing: keys.filter((item) => !(item.key in target.map)).length,
-        offset: start,
-        truncated: start - 1 + page.length < keys.length,
-        entries,
-      }
-    },
-    writeLang: async (source, translations) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const plan: Array<{ locale: string; entries: LangEntry[] }> = []
-      const notes: string[] = []
-      for (const requested of Object.keys(translations)) {
-        const entries = translations[requested] ?? []
-        if (entries.length === 0) continue
-        const resolved = resolveAgentLocale(requested)
-        if ('error' in resolved) return resolved.error
-        if (resolved.note) notes.push(resolved.note)
-        const hit = plan.find((item) => item.locale === resolved.locale)
-        if (hit) hit.entries.push(...entries)
-        else plan.push({ locale: resolved.locale, entries: [...entries] })
-      }
-      if (plan.length === 0) return { ok: false, error: 'translations 为空' }
-
-      const content = agentSourceContent(hit.script.id) ?? hit.script.content
-      const known = new Set(
-        collectSourceKeys(content, hit.script.name).map((item) => item.key),
-      )
-      let workspace = workspaceRef.current
-      const results: Array<Record<string, unknown>> = []
-      let writtenTotal = 0
-
-      for (const step of plan) {
-        const locale = step.locale
-        const path = langAssetPathFor(hit.script.name, locale)
-        const map = await readLangAsset(hit.pkg.id, path)
-        const next = { ...map }
-        const written: string[] = []
-        const skipped: string[] = []
-        for (const entry of step.entries) {
-          const key = entry.key.trim().toLowerCase()
-          if (!known.has(key)) {
-            skipped.push(entry.key)
-            continue
+  /**
+   * 平台文件通道：工作区只暴露「路径 → 文本」，插件据此读写工程文本。
+   * 依赖全部经 ref / 稳定回调读取，bridge 只创建一次（订阅不会因重渲染丢失）。
+   */
+  const fileBridge = useMemo(
+    () =>
+      createStageplayFileBridge({
+        workspaceRef,
+        activeIdRef,
+        valueRef,
+        bufferOwnerRef,
+        projectRef,
+        commitWorkspace,
+        flushEditorInto,
+        applyAgentFileWrite,
+        agentSourceContent,
+        stageLangWrite,
+        stagedLangText,
+        removeScriptSilent,
+        onAssetTextStaged: (path, text) => {
+          if (textMapRef.current?.fileName.toLowerCase() === path.toLowerCase()) {
+            textCacheRef.current = text
+            textMapRef.current.load()
           }
-          next[key] = entry.text
-          written.push(key)
-        }
-        if (written.length === 0) {
-          results.push({
-            locale,
-            path,
-            written,
-            skipped,
-            writtenCount: 0,
-            total: Object.keys(next).length,
-          })
-          continue
-        }
-        workspace = await writeLangAsset(workspace, hit.pkg.id, path, next)
-        writtenTotal += written.length
-        if (textMapRef.current?.fileName.toLowerCase() === path.toLowerCase()) {
-          textCacheRef.current = stringifyTextFile(next)
-          textMapRef.current.load()
-        }
-        results.push({
-          locale,
-          path,
-          written,
-          skipped,
-          writtenCount: written.length,
-          total: Object.keys(next).length,
-        })
-      }
+        },
+        getLocale: () => localeRef.current,
+        setReadOnlyPaths: (paths) => setAgentLockedPaths(paths),
+        setRunActive: (active) => setAgentRunning(active),
+        isSaveBusy: () => projectBusyRef.current,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  )
+  projectHostBridgeRef.current = fileBridge
+  useEffect(
+    () => registerWorkspaceFileBridge(fileBridge, agentScope),
+    [fileBridge, agentScope],
+  )
 
-      if (writtenTotal > 0) commitWorkspace(workspace)
-      if (writtenTotal === 0) {
-        return {
-          ok: false,
-          error: '没有任何键存在于正文里',
-          locales: results,
-          notes,
-          hint: '键写在正文里（单行 `narrator:7f3a91c2//`；多行块里键名单独占一行）；用 list_lang_keys 查，或先 parse_hs 成键',
-        }
-      }
-      return { ok: true, source: hit.script.name, locales: results, notes }
-    },
-    deleteLangKeys: async (source, keys, localeArg) => {
-      const resolved = resolveAgentLocale(localeArg)
-      if ('error' in resolved) return resolved.error
-      const target = await langTargetOf(source, resolved.locale)
-      if (!target) return { ok: false, error: `未找到文件：${source}` }
-      const next = { ...target.map }
-      const removed: string[] = []
-      for (const raw of keys) {
-        const key = raw.trim().toLowerCase()
-        if (!(key in next)) continue
-        delete next[key]
-        removed.push(key)
-      }
-      if (removed.length === 0) return { ok: true, removed: [], total: Object.keys(next).length }
-
-      const workspace = await writeLangAsset(
-        workspaceRef.current,
-        target.hit.pkg.id,
-        target.path,
-        next,
-      )
-      commitWorkspace(workspace)
-      if (
-        textMapRef.current?.fileName.toLowerCase() === target.path.toLowerCase()
-      ) {
-        textCacheRef.current = stringifyTextFile(next)
-        textMapRef.current.load()
-      }
-      return {
-        ok: true,
-        source: target.hit.script.name,
-        locale: target.lang,
-        removed,
-        total: Object.keys(next).length,
-      }
-    },
-    listVoiceStatus: async (source, localeArg) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const content = agentSourceContent(hit.script.id) ?? hit.script.content
-      const keys = collectSourceKeys(content, hit.script.name).map(
-        (item) => item.key,
-      )
-      const resolved = resolveAgentLocale(localeArg)
-      if ('error' in resolved) return resolved.error
-      const lang = resolved.locale
-      const entries = await voiceStatusOf(
-        hit.pkg.id,
-        hit.pkg.assets,
-        hit.script.name,
-        lang,
-        keys,
-      )
-      const missing = entries.filter((item) => item.state === 'missing')
-      return {
-        ok: true,
-        source: hit.script.name,
-        locale: lang,
-        total: entries.length,
-        missing: missing.map((item) => item.key),
-        entries,
-      }
-    },
-    parseHs: async (source, localeArg) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const resolved = resolveAgentLocale(localeArg)
-      if ('error' in resolved) return resolved.error
-      const lang = resolved.locale
-      const path = langAssetPathFor(hit.script.name, lang)
-      const map = await readLangAsset(hit.pkg.id, path)
-      const before = agentSourceContent(hit.script.id) ?? hit.script.content
-      const parsed = parseSourceText(before, map, hit.script.name)
-
-      if (parsed.entries.length === 0) {
-        return {
-          ok: true,
-          source: hit.script.name,
-          locale: lang,
-          created: 0,
-          skipped: parsed.skipped,
-          hint: '已经没有可成键的文本（要么都已成键，要么在 #stopparse 之后）',
-        }
-      }
-
-      // 先写映射再改正文：万一正文写入失败，只是多出几条孤儿译文，不会出现"有键无译文"
-      const next = { ...map }
-      for (const [key, text] of parsed.entries) next[key] = text
-      const workspace = await writeLangAsset(
-        workspaceRef.current,
-        hit.pkg.id,
-        path,
-        next,
-      )
-      commitWorkspace(workspace)
-      if (textMapRef.current?.fileName.toLowerCase() === path.toLowerCase()) {
-        textCacheRef.current = stringifyTextFile(next)
-        textMapRef.current.load()
-      }
-
-      const written = applyAgentFileWrite(
-        hit.script.id,
-        parsed.content,
-      )
-      if (!written) return { ok: false, error: '写入失败' }
-      return {
-        ok: true,
-        source: written.file,
-        locale: lang,
-        created: parsed.entries.length,
-        skipped: parsed.skipped,
-        keys: parsed.entries.map(([key]) => key),
-      }
-    },
-    unparseHs: async (source, localeArg) => {
-      const hit = findScriptByName(workspaceRef.current, source)
-      if (!hit) return { ok: false, error: `未找到文件：${source}` }
-      const resolved = resolveAgentLocale(localeArg)
-      if ('error' in resolved) return resolved.error
-      const lang = resolved.locale
-      const path = langAssetPathFor(hit.script.name, lang)
-      const map = await readLangAsset(hit.pkg.id, path)
-      const before = agentSourceContent(hit.script.id) ?? hit.script.content
-      const unparsed = unparseSourceText(before, map, hit.script.name)
-
-      if (unparsed.replaced === 0) {
-        return {
-          ok: false,
-          error: '没有可逆解析的键',
-          source: hit.script.name,
-          locale: lang,
-          missing: unparsed.missing,
-          multiline: unparsed.multiline,
-          hint: '先用 list_lang_keys 确认该语言有译文；多行译文目前不支持逆解析',
-        }
-      }
-
-      const written = applyAgentFileWrite(
-        hit.script.id,
-        unparsed.content,
-      )
-      if (!written) return { ok: false, error: '写入失败' }
-      return {
-        ok: true,
-        source: written.file,
-        locale: lang,
-        replaced: unparsed.replaced,
-        missing: unparsed.missing,
-        multiline: unparsed.multiline,
-      }
-    },
-    checkExport: async () => {
-      flushProjectEditors()
-      const workspace = getProjectSession().workspace
-      let pak: Awaited<ReturnType<typeof buildResourcePackZip>>
-      try {
-        pak = await buildResourcePackZip(workspace)
-      } catch (error) {
-        /*
-         * 引用解析不出来会让 PAK 导出**中止**（见 resourcePack）：预演要把这件事
-         * 当成"这份工程现在导不出 PAK"报出去，而不是让工具调用直接炸掉 ——
-         * Agent 拿到原话才能去修那条引用。
-         */
-        return {
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        }
-      }
-      const project = await buildProjectPackZip(workspace)
-      return {
-        ok: true,
-        pak: { files: pak.fileCount, warnings: pak.warnings },
-        project: { files: project.fileCount, warnings: project.warnings },
-      }
-    },
-  }
+  // 插件面板：工作区只从 loader 取贡献点，面板自己管理运行时（项目级单例）。
+  useEffect(() => {
+    const update = () => setPluginPanels(pluginLoader.panelsFor('stageplay'))
+    update()
+    const unsubscribe = pluginLoader.subscribe(update)
+    void activateBuiltinPlugins().then(update).catch((error) => {
+      console.warn('[hanshu] 插件激活失败', error)
+    })
+    return unsubscribe
+  }, [])
 
   useImperativeHandle(ref, () => ({
     handleMenuAction,
@@ -3149,6 +2682,7 @@ export const StageplayWorkspace = forwardRef<
       activeScriptId: workspace.activeScriptId,
       newFileMenuRequest,
       renameRequest,
+      lockedSourceNames: agentAutoKeyBlockedSources,
       onOpenScript: openScript,
       onCreate: handleExplorerCreate,
       onRename: handleShellRename,
@@ -3170,6 +2704,7 @@ export const StageplayWorkspace = forwardRef<
     assets: {
       onTransfer: assetActions.transfer,
       activeAssetId: workspace.activeAssetId,
+      isLocked: (path) => folderHasLockedAsset(agentLockedAssetPaths, path),
       onOpen: assetActions.openAsset,
       onDelete: assetActions.deleteAsset,
       onNewFolder: assetActions.newFolder,
@@ -3179,15 +2714,10 @@ export const StageplayWorkspace = forwardRef<
       },
       onDropIntoFolder: handleDropIntoFolder,
     },
-    agent: {
-      open: agentOpen,
-      host: agentHost,
-      packageName,
-      fileName: titleName,
-      content: () => valueRef.current,
-      selection: getEditorSelection,
-      onClose: () => setAgentOpen(false),
-    },
+    pluginPanels,
+    agentOpen,
+    onCloseAgent: () => setAgentOpen(false),
+    contextLabel: titleName,
     roles: {
       values: roles,
       enabled: editingHanshu,
@@ -3259,11 +2789,19 @@ export const StageplayWorkspace = forwardRef<
               const activeKey = visible ? editorPageKey(visible) : null
               if (!page || !editorPageExists(workspace, page)) return null
               if (pageId !== activeKey) {
+                const pageScript =
+                  page.kind === 'script' ? findScript(workspace, page.id) : null
                 return (
                   <SecondaryDockPage
                     page={page}
                     workspace={workspace}
-                    readOnly={projectBusy || serviceSession.binding?.handle.client.snapshot.role === 'viewer'}
+                    readOnly={
+                      projectBusy ||
+                      Boolean(
+                        pageScript && agentLockedSourceNames.has(pageScript.script.name),
+                      ) ||
+                      serviceSession.binding?.handle.client.snapshot.role === 'viewer'
+                    }
                     onChangeScript={writeScriptContent}
                   />
                 )
@@ -3292,6 +2830,11 @@ export const StageplayWorkspace = forwardRef<
                   <AssetPreview
                     packageId={activeAssetHit.pkg.id}
                     asset={activeAssetHit.asset}
+                    /*
+                     * `.lang` 的只读按「lang 锁」判断（文档 D2：语言文件看 lang 锁）；
+                     * 源文件锁不阻止人类编辑译文。只读时仍用 Monaco 呈现，只是保存入口不可用。
+                     */
+                    readOnly={agentLockedViewingAsset}
                     onSaveText={handleSaveTextAsset}
                   />
                 ) : ttsUseForm ? (
@@ -3387,19 +2930,34 @@ export const StageplayWorkspace = forwardRef<
                                 : undefined,
                             getVoice: () => voiceLibraryRef.current,
                             onEditRequest: (request) => {
+                              // 语言文本被 Agent 锁住：不给改译文（含改键名 / 改文本）
+                              if (rejectLockedLangEdit()) return
                               langEditSeqRef.current += 1
                               setLangEdit({
                                 id: langEditSeqRef.current,
                                 request,
                               })
                             },
-                            onUnitMenu: (request) => setUnitMenu(request),
-                            onUnitDrop: (request) => handleUnitDrop(request),
+                            onUnitMenu: (request) => {
+                              if (rejectLockedLangEdit()) return
+                              setUnitMenu(request)
+                            },
+                            onUnitDrop: (request) => {
+                              if (rejectLockedLangEdit()) return
+                              handleUnitDrop(request)
+                            },
                             // 缺失 / 无效态点按钮 = 去录音棚配一条
                             onEditVoice: (key) => editVoiceInStudio(key),
                             // 录音棚：左键点键名 / 划框都会走到这里
                             onUnitSelect: (request) => handleUnitSelect(request),
                             onMarquee: (request) => handleMarquee(request),
+                            // Agent 持锁期间禁止自动成键；解锁后也不把 agent 刚写出的正文再成键一遍
+                            // （内容级抑制：正文仍等于程序化写入的内容就跳过，用户一改就恢复）
+                            canAutoKey: () => {
+                              if (agentLockedSourceNamesRef.current.has(titleName)) return false
+                              const programmatic = agentWrittenContentRef.current.get(titleName)
+                              return !(programmatic !== undefined && valueRef.current === programmatic)
+                            },
                           })
                           // 绑定重建后，把录音棚的模式与选中态重新灌回去
                           setTextBindingSeq((seq) => seq + 1)
@@ -3422,7 +2980,11 @@ export const StageplayWorkspace = forwardRef<
                            * 录音棚打开时编辑器是**只读**的：那会儿左键点键名是"选中"、
                            * 空白处按下是"划框"，不允许再改正文（正常交互整体让位）。
                            */
-                          readOnly: projectBusy || studioOpen || serviceSession.binding?.handle.client.snapshot.role === 'viewer',
+                          readOnly:
+                            projectBusy ||
+                            studioOpen ||
+                            Boolean(agentWritingFile) ||
+                            serviceSession.binding?.handle.client.snapshot.role === 'viewer',
                           domReadOnly: studioOpen,
                           scrollBeyondLastLine: false,
                           automaticLayout: true,
@@ -3474,17 +3036,6 @@ export const StageplayWorkspace = forwardRef<
         />
       )}
 
-      {diffOpen && agentDiffs.length > 0 && (
-        <AgentDiffModal
-          diffs={agentDiffs}
-          onClose={() => setDiffOpen(false)}
-          onAccept={acceptAgentDiff}
-          onUndo={undoAgentDiff}
-          onAcceptAll={acceptAllAgentDiffs}
-          onUndoAll={undoAllAgentDiffs}
-        />
-      )}
-
       <StatusBarSlots
         active={isActive}
         left={
@@ -3505,22 +3056,6 @@ export const StageplayWorkspace = forwardRef<
                 {diskSavedAt
                   ? `已落盘 ${new Date(diskSavedAt).toLocaleTimeString()}`
                   : '工程未写入'}
-              </span>
-            )}
-            {agentDiffs.length > 0 && (
-              <span
-                className="status-on"
-                onClick={() => setDiffOpen(true)}
-                title="查看 Agent 修改对比"
-                role="button"
-                tabIndex={0}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    setDiffOpen(true)
-                  }
-                }}
-              >
-                Diff×{agentDiffs.length}
               </span>
             )}
           </>

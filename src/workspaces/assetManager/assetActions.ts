@@ -34,6 +34,8 @@ export type AssetActionDeps = {
   flushEditorInto?: (base: Workspace) => Workspace
   /** 资产集合变了：配音库 / 文本绑定之类要刷新（可选）。 */
   onAssetsChanged?: () => void
+  /** 资源或目录内有 Agent 正在使用的资产。 */
+  isLocked?: (path: string) => boolean
 }
 
 export type AssetActions = {
@@ -52,6 +54,8 @@ export type AssetActions = {
 
 export function createAssetActions(deps: AssetActionDeps): AssetActions {
   const clientOf = () => deps.projectRef.current?.handle.client ?? null
+  const isLocked = (path: string) => deps.isLocked?.(path) ?? false
+  const lockedMessage = (path: string) => `「${path}」包含 Agent 正在使用的资产，请等解锁后再试`
 
   const toggleAssets = (projectId: string) => {
     deps.commitWorkspace(toggleAssetsCollapsed(deps.workspaceRef.current, projectId))
@@ -67,6 +71,7 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
     const hit = findAsset(deps.workspaceRef.current, assetId)
     if (!hit) return
     const { pkg, asset } = hit
+    if (isLocked(asset.path)) throw new Error(lockedMessage(asset.path))
     const mime = asset.mime || 'application/json'
     const blob = new Blob([content], { type: mime })
     const sourceClient = clientOf()
@@ -95,9 +100,14 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
     if (!hit) return
     const { path } = hit.asset
     const packageId = hit.pkg.id
+    if (isLocked(path)) {
+      void alertDialog(lockedMessage(path))
+      return
+    }
     void confirmDialog({ message: `删除资产「${path}」？`, danger: true }).then(async (ok) => {
       if (!ok) return
       try {
+        if (isLocked(path)) throw new Error(lockedMessage(path))
         await createVoiceDiskSink(deps.projectRef.current?.handle ?? null).removeMany([path])
         await deleteAssetBlob(packageId, path)
         deps.commitWorkspace(removeAssetMeta(deps.workspaceRef.current, assetId))
@@ -138,10 +148,15 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
 
   const deleteFolder = (projectId: string, folderPath: string) => {
     if (folderPath === 'assets') return
+    if (isLocked(folderPath)) {
+      void alertDialog(lockedMessage(folderPath))
+      return
+    }
     void confirmDialog({ message: `删除文件夹「${folderPath}」及其下全部资产？`, danger: true }).then((ok) => {
       if (!ok) return
       const client = clientOf()
       void (async () => {
+        if (isLocked(folderPath)) throw new Error(lockedMessage(folderPath))
         if (client?.transactions.stagedWrites().some((edit) => edit.path.startsWith(`${folderPath}/`))) {
           throw new Error('文件夹内还有未保存的修改，请先保存或处理提交记录')
         }
@@ -166,6 +181,7 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
     let next = ensureAssetFolder(deps.workspaceRef.current, projectId, baseDir)
     let lastAssetId: string | null = null
     const failed: string[] = []
+    const locked: string[] = []
 
     for (const file of list) {
       const withPath = file as File & { webkitRelativePath?: string }
@@ -183,6 +199,10 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
         let n = 1
         while (sourceClient.entry(path) || next.packages.find(p => p.id === projectId)?.assets.some(a => a.path.toLowerCase() === path!.toLowerCase())) {
           path = `${original.slice(0, split)} (${n++})${original.slice(split)}`
+        }
+        if (isLocked(path)) {
+          locked.push(path)
+          continue
         }
         await sourceClient.apply([{op: 'write', path, data: file, version: null}], '导入资产')
         if (clientOf() !== sourceClient) return
@@ -204,7 +224,11 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
     if (clientOf() !== sourceClient) return
     deps.commitWorkspace({ ...next, activeAssetId: lastAssetId ?? next.activeAssetId })
     deps.onAssetsChanged?.()
-    if (failed.length > 0) void alertDialog(`部分文件导入失败：\n${failed.join('\n')}`)
+    const problems = [
+      locked.length > 0 ? `以下资产正被 Agent 使用，未导入：\n${locked.join('\n')}` : '',
+      failed.length > 0 ? `部分文件导入失败：\n${failed.join('\n')}` : '',
+    ].filter(Boolean)
+    if (problems.length > 0) void alertDialog(problems.join('\n\n'))
   }
 
   const moveAsset = (assetId: string, targetProjectId: string, targetDir: string) => {
@@ -214,6 +238,9 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
     void (async () => {
       const blob = await getAssetBlob(result.fromPackageId, result.fromPath)
       if (!blob) return
+      if (clientOf() !== client) return
+      const lockedPath = [result.fromPath, result.toPath].find(isLocked)
+      if (lockedPath) throw new Error(lockedMessage(lockedPath))
       if (client) {
         if (client.transactions.stagedWrites().some((edit) => edit.path === result.fromPath)) {
           throw new Error('该资产还有未保存的修改，请先保存再移动')
@@ -266,6 +293,8 @@ export function createAssetActions(deps: AssetActionDeps): AssetActions {
       return { asset, blob, version: snapshot?.version }
     }))
     if (clientOf() !== client) throw new Error('工程已切换')
+    const lockedPath = (cut ? [sourcePath, destination] : [destination]).find(isLocked)
+    if (lockedPath) throw new Error(lockedMessage(lockedPath))
     const to = (path: string) => destination + path.slice(sourcePath.length)
     const movingDirectory = cut && sourceEntry?.kind === 'directory'
     const edits: FileEdit[] = folders.map(path => ({ op: 'mkdir', path: to(path) }))

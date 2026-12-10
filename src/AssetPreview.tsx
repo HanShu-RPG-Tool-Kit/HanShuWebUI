@@ -20,6 +20,11 @@ type AssetPreviewProps = {
    * 提供后文本资产用**可写** JSON 编辑器打开；不提供则只读呈现。
    */
   onSaveText?: (content: string) => void | Promise<void>
+  /**
+   * 只读：仍用 Monaco 呈现文本资产（可看语法高亮、可滚动），但不可编辑、不显示保存入口。
+   * 用于 Agent 持锁期间（文档 D2：锁只对被锁的文件生效）。
+   */
+  readOnly?: boolean
 }
 
 /** 只读呈现时尽量格式化；解析失败就原样显示（损坏的 lang 也要能看见） */
@@ -46,20 +51,23 @@ export function AssetPreview({
   packageId,
   asset,
   onSaveText,
+  readOnly = false,
 }: AssetPreviewProps) {
   const [url, setUrl] = useState<string | null>(null)
   const [text, setText] = useState<string | null>(null)
   const [draft, setDraft] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const urlRef = useRef<string | null>(null)
   const draftRef = useRef<string | null>(null)
   const textRef = useRef<string | null>(null)
   const savingRef = useRef(false)
+  const saveTextRef = useRef(onSaveText)
 
   const json = isJsonAsset(asset.path, asset.mime)
   const texty = isTextAsset(asset.path, asset.mime)
-  const editable = texty && onSaveText != null
+  /** 文本资产有保存入口时用 Monaco；被 Agent 锁住时 Monaco 只读 */
+  const showEditor = texty && onSaveText != null
+  const editable = showEditor && !readOnly
 
   useEffect(() => {
     let cancelled = false
@@ -112,23 +120,24 @@ export function AssetPreview({
   const syntaxError = dirty ? jsonErrorOf(current, json) : null
   draftRef.current = draft
   textRef.current = text
-  savingRef.current = saving
+  saveTextRef.current = editable ? onSaveText : undefined
 
   const save = async () => {
-    if (!onSaveText || savingRef.current) return
+    const saveText = saveTextRef.current
+    if (!saveText || savingRef.current) return
     const next = draftRef.current
     const baseline = textRef.current
     if (next === null || next === baseline) return
     const err = jsonErrorOf(next, json)
     if (err) return
-    setSaving(true)
+    savingRef.current = true
     try {
-      await onSaveText(next)
+      await saveText(next)
       // 保存成功后以草稿为准，避免 updatedAt 变化触发的重读把光标跳走
       setText(next)
-      setDraft(null)
+      setDraft((draft) => draft === next ? null : draft)
     } finally {
-      setSaving(false)
+      savingRef.current = false
     }
   }
 
@@ -151,7 +160,12 @@ export function AssetPreview({
       {url && syntaxError && (
         <p className="asset-preview-error">JSON 语法错误：{syntaxError}</p>
       )}
-      {url && !audio && !image && editable && (
+      {readOnly && showEditor && (
+        <p role="status" title="Agent 正在使用该语言文件；锁释放后自动恢复编辑">
+          只读：Agent 使用中
+        </p>
+      )}
+      {url && !audio && !image && showEditor && (
         <div className="asset-preview-editor">
           <Editor
             height="100%"
@@ -159,10 +173,12 @@ export function AssetPreview({
             theme={HANSHU_THEME_ID}
             beforeMount={registerHanshuLanguage}
             value={current}
-            onChange={(next) => setDraft(next ?? '')}
+            onChange={(next) => {
+              if (editable) setDraft(next ?? '')
+            }}
             onMount={handleMount}
             options={{
-              readOnly: false,
+              readOnly: !editable,
               minimap: { enabled: false },
               fontSize: 13,
               scrollBeyondLastLine: false,
@@ -173,7 +189,7 @@ export function AssetPreview({
           />
         </div>
       )}
-      {url && !audio && !image && !editable && texty && (
+      {url && !audio && !image && !showEditor && texty && (
         <pre className="asset-preview-text">
           {json ? formatJsonText(text ?? '') : text ?? ''}
         </pre>

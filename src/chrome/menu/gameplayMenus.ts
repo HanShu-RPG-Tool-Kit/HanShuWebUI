@@ -46,6 +46,15 @@ export const gameplayMenuContribution: MenuContribution = {
       id: 'view',
       label: '查看',
       items: [
+        cmd('agent-panel', 'Agent 面板', {
+          checked: () => {
+            try {
+              return localStorage.getItem('hanshu.agentOpen.gameplay') === 'true'
+            } catch {
+              return false
+            }
+          },
+        }),
         cmd('asset-manager-panel', '资产管理器', {
           checked: () => gameplayViewFlags.get().assetManager,
         }),

@@ -1,6 +1,5 @@
-import type { ReactNode } from 'react'
-import type { AgentHost } from '../../agent/tools'
-import { AgentPanel } from '../../AgentPanel'
+import type { ComponentType, ReactNode } from 'react'
+import type { PanelContribution, PanelHostProps } from '../../plugin-sdk'
 import { AssetManagerPanel } from '../assetManager/AssetManagerPanel'
 import { emptyOrganization } from '../../project/explorerOrganization'
 import type { ExplorerOrganization } from '../../project/explorerOrganization'
@@ -30,6 +29,7 @@ export type StageplayDockHost = {
     activeScriptId: string | null
     newFileMenuRequest: number
     renameRequest: { id: string; seq: number } | null
+    lockedSourceNames: ReadonlySet<string>
     onOpenScript: (scriptId: string) => void
     onCreate: (typeId: NewFileTypeId, folderKey: string | null) => void
     onRename: (scriptId: string, base: string) => string | null
@@ -41,6 +41,7 @@ export type StageplayDockHost = {
   assets: {
     onTransfer: import('../assetManager/assetActions').AssetActions['transfer']
     activeAssetId: string | null
+    isLocked: (path: string) => boolean
     onOpen: (assetId: string) => void
     onDelete: (assetId: string) => void
     onNewFolder: (projectId: string, parentPath: string) => void
@@ -48,16 +49,10 @@ export type StageplayDockHost = {
     onImport: (projectId: string, files: FileList | File[], targetDir?: string) => void
     onDropIntoFolder: (targetProjectId: string, targetDir: string, source: import('../../drag/dragPayload').DragSource) => void
   }
-  agent: {
-    open: boolean
-    host: AgentHost
-    packageName: string
-    fileName: string
-    content: () => string
-    /** 编辑器里选中的文本；没有选区时返回空串（`AgentContext.selection`）。 */
-    selection: () => string
-    onClose: () => void
-  }
+  pluginPanels: readonly PanelContribution[]
+  agentOpen: boolean
+  onCloseAgent: () => void
+  contextLabel: string
   roles: {
     values: string[]
     /** 只有汉书正文才挂这一栏 */
@@ -109,6 +104,7 @@ export function stageplayDockPanels(host: StageplayDockHost): DockPanelSpec[] {
       activeScriptId={host.explorer.activeScriptId}
       newFileMenuRequest={host.explorer.newFileMenuRequest}
       renameRequest={host.explorer.renameRequest}
+      lockedSourceNames={host.explorer.lockedSourceNames}
       onOpenScript={host.explorer.onOpenScript}
       onCreate={host.explorer.onCreate}
       onRename={host.explorer.onRename}
@@ -141,6 +137,7 @@ export function stageplayDockPanels(host: StageplayDockHost): DockPanelSpec[] {
             onTransfer={host.assets.onTransfer}
             project={project}
             activeAssetId={host.assets.activeAssetId}
+            isLocked={host.assets.isLocked}
             onOpenAsset={host.assets.onOpen}
             onDeleteAsset={host.assets.onDelete}
             onNewAssetFolder={host.assets.onNewFolder}
@@ -153,30 +150,31 @@ export function stageplayDockPanels(host: StageplayDockHost): DockPanelSpec[] {
           <div className="asset-manager-empty">请先打开工程</div>
         ),
     },
-    {
-      id: 'agent',
-      title: 'Agent',
-      visible: host.agent.open,
-      defaultPlacement: 'left',
-      defaultSize: 360,
-      minSize: 220,
-      render: (dock) => (
-        <AgentPanel
-          open={host.agent.open}
-          host={host.agent.host}
-          onClose={host.agent.onClose}
-          placement={dock.placement}
-          onTitlePointerDown={dock.onTitlePointerDown}
-          onRedock={dock.onRedock}
-          getContext={() => ({
-            packageName: host.agent.packageName,
-            fileName: host.agent.fileName,
-            content: host.agent.content(),
-            selection: host.agent.selection(),
-          })}
-        />
-      ),
-    },
+    ...host.pluginPanels.map((panel): DockPanelSpec => {
+      const Panel = panel.component as ComponentType<PanelHostProps & { contextLabel?: string }>
+      const isAgent = panel.id === 'agent'
+      return {
+        id: panel.id,
+        title: panel.title,
+        visible: isAgent ? host.agentOpen : (panel.defaultOpen ?? true),
+        defaultPlacement: panel.placement ?? 'left',
+        defaultSize: panel.defaultSize ?? 360,
+        minSize: panel.minSize ?? 220,
+        maxSize: panel.maxSize,
+        render: (dock) => (
+          <Panel
+            open={isAgent ? host.agentOpen : true}
+            onClose={() => {
+              if (isAgent) host.onCloseAgent()
+            }}
+            contextLabel={host.contextLabel}
+            placement={dock.placement}
+            onTitlePointerDown={dock.onTitlePointerDown}
+            onRedock={dock.onRedock}
+          />
+        ),
+      }
+    }),
     {
       id: 'roles',
       title: '备选角色',

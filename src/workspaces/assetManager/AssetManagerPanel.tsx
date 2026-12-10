@@ -52,6 +52,7 @@ export function AssetManagerPanel({
   project,
   onTransfer,
   activeAssetId,
+  isLocked,
   onOpenAsset,
   onDeleteAsset,
   onNewAssetFolder,
@@ -63,6 +64,7 @@ export function AssetManagerPanel({
   onTransfer: AssetActions["transfer"];
   project: Project;
   activeAssetId?: string | null;
+  isLocked?: (path: string) => boolean;
   /** 点开资产：剧本 / 游戏性 / 视听都接到主编辑区的 AssetPreview。 */
   onOpenAsset?: (assetId: string) => void;
   onDeleteAsset: (assetId: string) => void;
@@ -110,7 +112,16 @@ export function AssetManagerPanel({
     const element = event.currentTarget as HTMLElement;
     const path = element.closest<HTMLElement>('[data-asset-path]')?.dataset.assetPath ?? selectedDir.path;
     selected.current = path;
-    setContextMenu({ x: event.clientX, y: event.clientY, items: [...transferMenu(path, element.closest<HTMLElement>('[data-asset-path]')?.dataset.assetDirectory === 'true' || !element.closest('[data-asset-path]')), ...items] });
+    const commands = [...transferMenu(path, element.closest<HTMLElement>('[data-asset-path]')?.dataset.assetDirectory === 'true' || !element.closest('[data-asset-path]')), ...items];
+    setContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      items: isLocked?.(path)
+        ? commands.map((item) => item.id === 'delete' || item.id === 'cut'
+          ? { ...item, disabled: true, hint: 'Agent 正在使用，请等解锁后再试' }
+          : item)
+        : commands,
+    });
   };
   const importInputRef = useRef<HTMLInputElement>(null);
   const importDirRef = useRef("assets");
@@ -174,6 +185,7 @@ export function AssetManagerPanel({
       onCut={event => {
         const path = selected.current;
         if (!path || path === 'assets' || (event.target instanceof Element && event.target.closest('input,textarea,[contenteditable=true]'))) return;
+        if (isLocked?.(path)) { event.preventDefault(); return; }
         event.preventDefault(); setClipboard({ path, cut: true, projectId: project.id });
         event.clipboardData.setData('application/x-hanshu-asset', JSON.stringify({path, projectId: project.id}));
       }}
@@ -269,6 +281,7 @@ export function AssetManagerPanel({
           <AssetBrowser
             pkgId={project.id}
             dir={selectedDir}
+            isLocked={isLocked}
             view={browserView}
             activeAssetId={activeAssetId ?? null}
             onSelectFolder={(path) => { selected.current = path; setSelectedPath(path); }}
@@ -494,6 +507,7 @@ function folderMenuItems(
 function AssetBrowser({
   pkgId,
   dir,
+  isLocked,
   view,
   activeAssetId,
   onSelectFolder,
@@ -508,6 +522,7 @@ function AssetBrowser({
 }: {
   pkgId: string;
   dir: AssetTreeDir;
+  isLocked?: (path: string) => boolean;
   view: BrowserView;
   activeAssetId: string | null;
   onSelectFolder: (path: string) => void;
@@ -598,6 +613,7 @@ function AssetBrowser({
                 asset={node.asset as AssetFile}
                 view={view}
                 active={node.asset.id === activeAssetId}
+                locked={isLocked?.(node.asset.path) ?? false}
                 onOpen={onOpenAsset ? () => onOpenAsset(node.asset.id) : undefined}
                 onDelete={() => onDeleteAsset(node.asset.id)}
                 showContext={showContext}
@@ -646,6 +662,7 @@ function AssetRow({
   asset,
   view,
   active,
+  locked,
   onOpen,
   onDelete,
   showContext,
@@ -654,6 +671,7 @@ function AssetRow({
   asset: AssetFile;
   view: BrowserView;
   active: boolean;
+  locked: boolean;
   onOpen?: () => void;
   onDelete: () => void;
   showContext: (event: ReactMouseEvent, items: ExplorerContextItem[]) => void;
@@ -745,7 +763,12 @@ function AssetRow({
         {!icons && <span className="asset-manager-entry-meta">{formatBytes(asset.size)}</span>}
         {!icons && (
           <div className="explorer-row-actions">
-            <button type="button" title="删除资产" onClick={onDelete}>
+            <button
+              type="button"
+              title={locked ? 'Agent 正在使用，请等解锁后再试' : '删除资产'}
+              disabled={locked}
+              onClick={onDelete}
+            >
               ×
             </button>
           </div>

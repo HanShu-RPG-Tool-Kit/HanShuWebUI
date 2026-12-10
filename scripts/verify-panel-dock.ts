@@ -88,9 +88,12 @@ assert.ok(
   !/workspaceRef|useState|useRef/.test(stageplayPanels),
   '面板声明不持有工作区状态：依赖只能从 host 传进来',
 )
-for (const id of ['explorer', 'asset-manager', 'agent', 'roles', 'studio']) {
+for (const id of ['explorer', 'asset-manager', 'roles', 'studio']) {
   assert.ok(stageplayPanels.includes(`id: '${id}'`), `面板 ${id} 仍在声明表里`)
 }
+const agentPlugin = await readFile(new URL('../src/plugins/agent/index.ts', import.meta.url), 'utf8')
+assert.match(agentPlugin, /id: 'agent'/, 'Agent 面板由插件注册')
+assert.match(stageplayPanels, /host\.pluginPanels\.map/, '剧本停靠布局接收插件面板')
 // 一个视图一份布局：每个 PanelDock 都必须显式传自己的键，且各视图的键互不相同。
 // 少了这条，某个视图会悄悄落回默认键、和别的视图共用一份布局。
 const mounts = [
