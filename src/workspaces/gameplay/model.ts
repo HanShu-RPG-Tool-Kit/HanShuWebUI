@@ -322,7 +322,7 @@ export function endInternalNameIssue(_flow: ProgressFlow, _id: string, value: st
 }
 
 /** All authoring and debugger labels share the same nonlocalized progress name. */
-export function flowNodeLabel(flow: ProgressFlow, id: string, resolveText?: (key: string) => string | null): string {
+export function flowNodeLabel(flow: ProgressFlow, id: string, _resolveText?: (key: string) => string | null): string {
   const progress = getProgressNode(flow, id)
   if (progress) return progress.identifier || '未填写进度标识符'
   const predicate = getPredicateNode(flow, id)
@@ -337,7 +337,7 @@ export function flowNodeLabel(flow: ProgressFlow, id: string, resolveText?: (key
 /** Shape checks protect views; semantic errors remain editable and appear in validation. */
 export function parseFlow(source: string): ProgressFlow {
   const v = parseJsonValue(source)
-  const require = (ok: unknown, path: string): void => { if (!ok) throw new Error(`${path}：树图文档结构不正确`) }
+  function require(ok: unknown, path: string): asserts ok { if (!ok) throw new Error(`${path}：树图文档结构不正确`) }
   const checkExtensions = (v: Record<string, unknown>, path: string) => require(v.extensions === undefined || isObject(v.extensions), `${path}.extensions`)
   const checkText = (v: unknown, path: string) => require(isObject(v) && typeof v.text === 'string' && !Object.hasOwn(v, 'key'), path)
   const checkKits = (v: unknown, path: string) => require(Array.isArray(v) && v.every(item => typeof item === 'string' && item.trim()) && new Set(v).size === v.length, path)
@@ -507,11 +507,12 @@ export function parseFlow(source: string): ProgressFlow {
       const node = value as FlowEndNode
       const raw = value as Record<string, unknown>
       if (!Object.hasOwn(raw, 'internalName') || typeof raw.internalName !== 'string' || !String(raw.internalName).trim()) {
-        // 旧作者文档缺字段时补默认名，不改稳定节点 ID。
-        let name = `end`, suffix = 1
-        while (usedEndNames.has(`${name}_${suffix}`)) suffix++
-        raw.internalName = `${name}_${suffix}`
-        usedEndNames.add(raw.internalName)
+        // 给旧文档补结局名时保留原来的节点编号
+        let suffix = 1
+        while (usedEndNames.has(`end_${suffix}`)) suffix++
+        const internalName = `end_${suffix}`
+        raw.internalName = internalName
+        usedEndNames.add(internalName)
       }
       require(Object.keys(raw).every(key => ['internalName', 'title', 'rewardKits', 'extensions'].includes(key)), `ends.${id}（不支持旧草稿字段）`)
       delete raw.title
