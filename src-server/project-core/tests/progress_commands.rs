@@ -401,19 +401,109 @@ fn recovery_publishes_selective_undo_only_after_the_durable_commit_decision() {
     }
 }
 
+fn add_completion_graph(graph: Value) -> Value {
+    apply(vec![
+        field("completion", json!("all"), json!("custom")),
+        json!({
+            "target": {"kind": "field", "field": "completionGraph"},
+            "expected": {"present": false, "value": null},
+            "value": {"present": true, "value": graph}
+        }),
+    ])
+}
+
+#[test]
+fn completion_graph_saves_both_goal_ports_and_multiple_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, sid, _) = setup(dir.path());
+    let graph = json!({
+        "nodes": [
+            {"id":"g", "type":"goal", "goalId":"goal-a"},
+            {"id":"out", "type":"output"},
+            {"id":"other", "type":"output"}
+        ],
+        "links": [
+            {"id":"ok", "from":"g", "fromPort":"output", "to":"out", "toPort":"input"},
+            {"id":"fail", "from":"g", "fromPort":"output2", "to":"out", "toPort":"input2"}
+        ]
+    });
+    let added = command(&mut engine, &sid, add_completion_graph(graph.clone()));
+    ok(&added);
+    assert_eq!(read(dir.path(), SOURCE)["completionGraph"], graph);
+    let mut moved = graph.clone();
+    moved["links"][1]["to"] = json!("other");
+    let edit = command(
+        &mut engine,
+        &sid,
+        apply(vec![field("completionGraph", graph.clone(), moved.clone())]),
+    );
+    ok(&edit);
+    assert_eq!(read(dir.path(), SOURCE)["completionGraph"], moved);
+    ok(&command(
+        &mut engine,
+        &sid,
+        json!({"command":"revert","transactionId":edit.transaction_id}),
+    ));
+    assert_eq!(read(dir.path(), SOURCE)["completionGraph"], graph);
+}
+
+#[test]
+fn completion_graph_rejects_invalid_ports_and_duplicate_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, sid, _) = setup(dir.path());
+    let graph = json!({
+        "nodes": [
+            {"id":"g", "type":"goal", "goalId":"goal-a"},
+            {"id":"logic", "type":"logic", "op":"not"},
+            {"id":"out", "type":"output"}
+        ],
+        "links": [
+            {"id":"a", "from":"g", "fromPort":"output2", "to":"logic", "toPort":"input"},
+            {"id":"b", "from":"logic", "fromPort":"output", "to":"out", "toPort":"input2"},
+            {"id":"c", "from":"g", "fromPort":"output", "to":"out", "toPort":"input"}
+        ]
+    });
+    for (index, key, value) in [
+        (0, "fromPort", "output"),
+        (0, "toPort", "input2"),
+        (1, "fromPort", "output2"),
+        (1, "toPort", "input"),
+        (2, "fromPort", "input"),
+        (2, "toPort", "output"),
+    ] {
+        let mut bad = graph.clone();
+        bad["links"][index][key] = json!(value);
+        rejected(
+            &command(&mut engine, &sid, add_completion_graph(bad)),
+            "invalid",
+        );
+    }
+    let mut partial = graph.clone();
+    partial["links"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("toPort");
+    rejected(
+        &command(&mut engine, &sid, add_completion_graph(partial.clone())),
+        "invalid",
+    );
+    partial["links"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("fromPort");
+    rejected(
+        &command(&mut engine, &sid, add_completion_graph(partial)),
+        "invalid",
+    );
+    ok(&command(&mut engine, &sid, add_completion_graph(graph)));
+}
+
 #[test]
 fn custom_completion_graph_conflict_and_selective_undo() {
     let dir = tempfile::tempdir().unwrap();
     let (mut engine, sid, _) = setup(dir.path());
     let graph = json!({"nodes":[{"id":"ref","type":"goal","goalId":"goal-a"},{"id":"output","type":"output"}],"links":[{"id":"wire","from":"ref","to":"output"}]});
-    let added = command(
-        &mut engine,
-        &sid,
-        apply(vec![
-            field("completion", json!("all"), json!("custom")),
-            json!({"target":{"kind":"field","field":"completionGraph"},"expected":{"present":false,"value":null},"value":{"present":true,"value":graph}}),
-        ]),
-    );
+    let added = command(&mut engine, &sid, add_completion_graph(graph.clone()));
     ok(&added);
     assert_eq!(read(dir.path(), SOURCE)["completionGraph"], graph);
     ok(&command(&mut engine, &sid, apply(vec![count(1, 8)])));
@@ -457,23 +547,26 @@ fn completion_graph_checks_topology_and_rejects_persisted_layout() {
     let dir = tempfile::tempdir().unwrap();
     let (mut engine, sid, _) = setup(dir.path());
     let draft = json!({"nodes":[{"id":"output","type":"output"},{"id":"a","type":"logic","op":"not"},{"id":"b","type":"logic","op":"and"},{"id":"g","type":"goal","goalId":"deleted-goal"}],"links":[]});
-    let add = |graph: Value| {
-        apply(vec![
-            field("completion", json!("all"), json!("custom")),
-            json!({"target":{"kind":"field","field":"completionGraph"},"expected":{"present":false,"value":null},"value":{"present":true,"value":graph}}),
-        ])
-    };
     let mut cycle = draft.clone();
     cycle["links"] = json!([{"id":"e1","from":"a","to":"b"},{"id":"e2","from":"b","to":"a"}]);
-    rejected(&command(&mut engine, &sid, add(cycle)), "invalid");
+    rejected(
+        &command(&mut engine, &sid, add_completion_graph(cycle)),
+        "invalid",
+    );
     let mut over = draft.clone();
     over["links"] = json!([{"id":"e1","from":"b","to":"a"},{"id":"e2","from":"g","to":"a"}]);
-    rejected(&command(&mut engine, &sid, add(over)), "invalid");
+    rejected(
+        &command(&mut engine, &sid, add_completion_graph(over)),
+        "invalid",
+    );
     let mut layout = draft.clone();
     layout["nodes"][0]["position"] = json!({"x":1,"y":2});
-    rejected(&command(&mut engine, &sid, add(layout)), "invalid");
+    rejected(
+        &command(&mut engine, &sid, add_completion_graph(layout)),
+        "invalid",
+    );
     assert_eq!(read(dir.path(), SOURCE)["completion"], "all");
-    ok(&command(&mut engine, &sid, add(draft)));
+    ok(&command(&mut engine, &sid, add_completion_graph(draft)));
 }
 
 #[test]
