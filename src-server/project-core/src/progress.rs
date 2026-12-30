@@ -258,7 +258,7 @@ fn validate_condition_rule(rule: &Value, allow_legacy_repeat: bool) -> bool {
     }
 }
 
-/// Drafts may be incomplete or reference a deleted goal. Topology must still be a forest.
+/// 草稿可以缺少输入或引用已删除的目标
 fn validate_completion_graph(graph: &Value) -> Result<()> {
     use std::collections::BTreeMap;
     let invalid = || Error::new("invalid", "自定义完成图结构无效，服务器未保存");
@@ -296,11 +296,17 @@ fn validate_completion_graph(graph: &Value) -> Result<()> {
         }
         by_id.insert(id, node);
     }
-    check(outputs == 1)?;
-    let mut outgoing = BTreeMap::new();
+    check(outputs > 0)?;
+    // 旧图只有一个完成输出且所有连线都不带端口
+    let legacy = outputs == 1
+        && links
+            .iter()
+            .all(|link| link.get("fromPort").is_none() && link.get("toPort").is_none());
+    let mut goal_ports = BTreeSet::new();
+    let mut logic_next = BTreeMap::new();
     let mut incoming = BTreeMap::new();
     for link in links {
-        check(keys(link, &["id", "from", "to"]))?;
+        check(keys(link, &["id", "from", "fromPort", "to", "toPort"]))?;
         let id = link["id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())
@@ -310,26 +316,40 @@ fn validate_completion_graph(graph: &Value) -> Result<()> {
         let to = link["to"].as_str().ok_or_else(invalid)?;
         let source = by_id.get(from).ok_or_else(invalid)?;
         let target = by_id.get(to).ok_or_else(invalid)?;
-        check(source["type"] != "output" && outgoing.insert(from, to).is_none())?;
-        let limit = if target["type"] == "goal" {
-            0
-        } else if target["type"] == "output" || target["op"] == "not" {
-            1
-        } else if target["op"] == "xor" {
-            2
+        let (from_port, to_port) = if legacy {
+            ("output", "input")
         } else {
-            usize::MAX
+            (
+                link["fromPort"].as_str().ok_or_else(invalid)?,
+                link["toPort"].as_str().ok_or_else(invalid)?,
+            )
         };
-        let count = incoming.entry(to).or_insert(0usize);
+        // 同一目标的成功口和失败口各能接一条线
+        match (source["type"].as_str(), from_port) {
+            (Some("goal"), "output" | "output2") => check(goal_ports.insert((from, from_port)))?,
+            (Some("logic"), "output") => check(logic_next.insert(from, to).is_none())?,
+            _ => return Err(invalid()),
+        }
+        let limit = match (target["type"].as_str(), to_port) {
+            (Some("output"), "input" | "input2") => 1,
+            (Some("logic"), "input") => match target["op"].as_str() {
+                Some("not") => 1,
+                Some("xor") => 2,
+                _ => usize::MAX,
+            },
+            _ => return Err(invalid()),
+        };
+        let count = incoming.entry((to, to_port)).or_insert(0usize);
         *count += 1;
         check(*count <= limit)?;
     }
-    for id in by_id.keys() {
+    // 只有逻辑节点能同时接收和发出连线  所以只在逻辑节点间查环
+    for id in logic_next.keys() {
         let mut seen = BTreeSet::new();
         let mut current = Some(*id);
         while let Some(id) = current {
             check(seen.insert(id))?;
-            current = outgoing.get(id).copied();
+            current = logic_next.get(id).copied();
         }
     }
     Ok(())
