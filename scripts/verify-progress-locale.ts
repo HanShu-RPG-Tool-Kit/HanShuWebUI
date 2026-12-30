@@ -46,7 +46,11 @@ assert.equal(map.get('name2'), '驿站')
 
 const progress = createProgress('旧明文标题')
 assert.equal(progress.name, 'name')
-assert.deepEqual(createProgressLocaleSeeds('旧明文标题'), { name: '旧明文标题', description: '' })
+assert.deepEqual(createProgressLocaleSeeds('旧明文标题'), {
+  name: '旧明文标题',
+  description: '',
+  'progress.progress_start.tracking': '',
+})
 const legacyProgress = {
   ...progress,
   name: '明文标题',
