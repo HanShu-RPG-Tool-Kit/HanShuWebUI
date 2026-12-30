@@ -464,6 +464,7 @@
 }
 
 .asset-manager .is-drop-target > .explorer-row,
+.asset-manager .is-drop-target > .asset-manager-entry,
 .asset-manager .asset-manager-view.is-drop-target {
   background: rgba(71, 114, 179, 0.28);
   outline: 1px solid var(--am-accent);

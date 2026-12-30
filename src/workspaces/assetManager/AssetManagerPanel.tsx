@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import {
   assetFileName,
   buildAssetTree,
@@ -22,6 +22,7 @@ import "./assetManager.css";
 const TransferContext = createContext<{ menu: (path: string, directory?: boolean) => ExplorerContextItem[]; select: (path: string) => void } | null>(null);
 
 
+type DropIntoFolder = (projectId: string, dir: string, source: DragSource, copy: boolean) => void;
 type BrowserView = "list" | "icons";
 const VIEW_STORAGE_KEY = "hanshu.assetManager.view.v1";
 
@@ -91,6 +92,13 @@ export function AssetManagerPanel({
     busyRef.current = true; setBusy(true);
     try { await task(); } catch (error) { await alertDialog(String(error)); }
     finally { busyRef.current = false; setBusy(false); }
+  };
+  const dropIntoFolder: DropIntoFolder = (id, dir, source, copy) => {
+    if (copy && source.kind === "asset") {
+      if (source.packageId === id) void run(() => onTransfer(id, source.path, dir, false));
+      return;
+    }
+    onDropIntoFolder(id, dir, source);
   };
   const paste = (dir: string) => run(async () => {
     const item = clipboard;
@@ -164,18 +172,6 @@ export function AssetManagerPanel({
   return (
     <TransferContext.Provider value={{ menu: transferMenu, select: path => { selected.current = path; } }}>
     <section className="asset-manager" tabIndex={0} aria-busy={busy}
-      onDropCapture={event => {
-        if (!event.ctrlKey) return;
-        const raw = event.dataTransfer.getData('application/x-hanshu-drag');
-        if (!raw) return;
-        try {
-          const source = JSON.parse(raw) as DragSource;
-          if (source.kind !== 'asset' || source.packageId !== project.id) return;
-          const folder = (event.target as Element).closest<HTMLElement>('[data-asset-directory=true]')?.dataset.assetPath ?? selectedDir.path;
-          event.preventDefault(); event.stopPropagation(); endDrag();
-          void run(() => onTransfer(project.id, source.path, folder, false));
-        } catch { /* unrelated external drag */ }
-      }}
       onCopy={event => {
         const path = selected.current;
         if (!path || path === 'assets' || (event.target instanceof Element && event.target.closest('input,textarea,[contenteditable=true]'))) return;
@@ -271,7 +267,7 @@ export function AssetManagerPanel({
             onNewAssetFolder={onNewAssetFolder}
             onDeleteAssetFolder={onDeleteAssetFolder}
             onImportAssets={onImportAssets}
-            onDropIntoFolder={onDropIntoFolder}
+            onDropIntoFolder={dropIntoFolder}
             onRequestImport={requestImport}
             showContext={showContext}
           />
@@ -289,7 +285,7 @@ export function AssetManagerPanel({
             onDeleteAsset={onDeleteAsset}
             onDeleteAssetFolder={onDeleteAssetFolder}
             onImportAssets={onImportAssets}
-            onDropIntoFolder={onDropIntoFolder}
+            onDropIntoFolder={dropIntoFolder}
             onRequestImport={requestImport}
             onNewAssetFolder={onNewAssetFolder}
             showContext={showContext}
@@ -357,7 +353,7 @@ function FolderTree({
   onNewAssetFolder: (packageId: string, parentPath: string) => void;
   onDeleteAssetFolder: (packageId: string, folderPath: string) => void;
   onImportAssets: (packageId: string, files: FileList | File[], targetDir?: string) => void;
-  onDropIntoFolder: (targetPackageId: string, targetDir: string, source: DragSource) => void;
+  onDropIntoFolder: DropIntoFolder;
   onRequestImport: (dir: string) => void;
   showContext: (event: ReactMouseEvent, items: ExplorerContextItem[]) => void;
 }) {
@@ -367,7 +363,7 @@ function FolderTree({
   const selected = dir.path === selectedPath;
   const dirDrop = useFolderDropTarget({
     onFiles: (files) => onImportAssets(pkgId, files, dir.path),
-    onPayload: (source) => onDropIntoFolder(pkgId, dir.path, source),
+    onPayload: (source, copy) => onDropIntoFolder(pkgId, dir.path, source, copy),
   });
 
   const openFolderMenu = (event: ReactMouseEvent) => {
@@ -504,6 +500,12 @@ function folderMenuItems(
   ];
 }
 
+// 拖到子目录时由子目录接收文件
+function FolderDropItem({ children, ...options }: Parameters<typeof useFolderDropTarget>[0] & { children: ReactNode }) {
+  const drop = useFolderDropTarget(options);
+  return <li className={drop.active ? "is-drop-target" : undefined} {...drop.handlers}>{children}</li>;
+}
+
 function AssetBrowser({
   pkgId,
   dir,
@@ -530,7 +532,7 @@ function AssetBrowser({
   onDeleteAsset: (assetId: string) => void;
   onDeleteAssetFolder: (packageId: string, folderPath: string) => void;
   onImportAssets: (packageId: string, files: FileList | File[], targetDir?: string) => void;
-  onDropIntoFolder: (targetPackageId: string, targetDir: string, source: DragSource) => void;
+  onDropIntoFolder: DropIntoFolder;
   onRequestImport: (dir: string) => void;
   onNewAssetFolder: (packageId: string, parentPath: string) => void;
   showContext: (event: ReactMouseEvent, items: ExplorerContextItem[]) => void;
@@ -539,7 +541,7 @@ function AssetBrowser({
   const files = dir.children.filter((node) => node.kind === "file");
   const dirDrop = useFolderDropTarget({
     onFiles: (dropped) => onImportAssets(pkgId, dropped, dir.path),
-    onPayload: (source) => onDropIntoFolder(pkgId, dir.path, source),
+    onPayload: (source, copy) => onDropIntoFolder(pkgId, dir.path, source, copy),
   });
   const icons = view === "icons";
 
@@ -569,7 +571,11 @@ function AssetBrowser({
       ) : (
         <ul className={`asset-manager-entries${icons ? " is-icons" : " is-list"}`}>
           {childDirs.map((child) => (
-            <li key={`dir:${child.path}`}>
+            <FolderDropItem
+              key={`dir:${child.path}`}
+              onFiles={files => onImportAssets(pkgId, files, child.path)}
+              onPayload={(source, copy) => onDropIntoFolder(pkgId, child.path, source, copy)}
+            >
               <div
                 data-asset-path={child.path}
                 data-asset-directory="true"
@@ -602,7 +608,7 @@ function AssetBrowser({
                 </button>
                 {!icons && <span className="asset-manager-entry-meta">文件夹</span>}
               </div>
-            </li>
+            </FolderDropItem>
           ))}
           {files.map((node) => {
             if (node.kind !== "file") return null;

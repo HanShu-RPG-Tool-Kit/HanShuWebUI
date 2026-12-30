@@ -33,6 +33,7 @@ export async function synchronizeProject(client: ProjectClient): Promise<string>
   }
   for (const synchronize of [...client.syncParticipants.values()]) { try { await synchronize() } catch(e) { errors.push(String(e)) } current() }
   try {const {synchronizeSkinDrafts}=await import('../skin/local/synchronizeDrafts');await synchronizeSkinDrafts(client)}catch(e){errors.push(String(e))}current()
+  await client.assetTextDrafts.flush(); current()
   await client.transactions.idle(); await client.refresh(); current()
 
   // Frozen failed business commands retain their atomic scope. A stale command

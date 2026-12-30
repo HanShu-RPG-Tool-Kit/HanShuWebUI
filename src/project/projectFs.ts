@@ -324,7 +324,10 @@ export async function refreshServiceProject(binding: BoundProject, current: Work
   })
   let assets = [...pkg.assets]
   let assetChanges = 0
+  // 远端读取期间开始编辑的草稿也要保留原来的版本
+  const editingAsset = (path: string) => semanticDrafts.has(path) || client.assetTextDrafts.has(path)
   for (const entry of client.tree.entries.filter(e => e.kind === 'file' && e.path.startsWith('assets/'))) {
+    if (editingAsset(entry.path)) continue
     const epoch = assetCacheEpoch(pkg.id,entry.path)
     const index = assets.findIndex(a => a.path === entry.path)
     if (index >= 0 && client.baseline.get(entry.path) === entry.version) continue
@@ -333,7 +336,9 @@ export async function refreshServiceProject(binding: BoundProject, current: Work
       if (local) { const hash = await sha256Hex(await local.arrayBuffer()); if (hash !== client.baseline.get(entry.path)) continue }
     }
     const blob = await client.read(entry.path, false, entry.version)
-    if(!await cacheRemoteAsset(pkg.id,entry.path,blob,epoch))continue
+    if (editingAsset(entry.path)) continue
+    if (!await cacheRemoteAsset(pkg.id, entry.path, blob, epoch)) continue
+    if (editingAsset(entry.path)) continue
     client.baseline.set(entry.path,entry.version)
     client.originals.set(entry.path,{version:entry.version,data:blob})
     client.assetEpochs.set(entry.path, assetCacheEpoch(pkg.id, entry.path))
@@ -342,11 +347,11 @@ export async function refreshServiceProject(binding: BoundProject, current: Work
     if (index >= 0) assets[index] = asset; else assets.push(asset)
   }
   for(const asset of [...assets]) {
-    if(client.entry(asset.path) || !client.baseline.has(asset.path))continue
+    if (client.entry(asset.path) || !client.baseline.has(asset.path) || editingAsset(asset.path)) continue
     const epoch=assetCacheEpoch(pkg.id,asset.path)
     const blob=await getAssetBlob(pkg.id,asset.path)
     if(blob){const hash=await sha256Hex(await blob.arrayBuffer());if(hash!==client.baseline.get(asset.path))continue}
-    if(assetCacheEpoch(pkg.id,asset.path)!==epoch)continue
+    if (editingAsset(asset.path) || assetCacheEpoch(pkg.id, asset.path) !== epoch) continue
     assets=assets.filter(a=>a.path!==asset.path);client.baseline.delete(asset.path);assetChanges++
   }
   const organizationEntry = client.entry(EXPLORER_ORGANIZATION_PATH)
@@ -427,6 +432,7 @@ export async function saveProjectToDirectory(binding: BoundProject, workspace: W
   await client.flushProgressEdits()
   await client.assertEditingIntent(client.transactions.getSnapshot().pendingPaths.map(path => ({ op: 'write', path })))
   let savedName = binding.manifest.name
+  await client.assetTextDrafts.flush()
   await client.transactions.submit('保存工程修改', async () => {
     // Preparation can update the workspace asynchronously. Read it AFTER the barrier,
     // rather than using the snapshot that the Save button captured before IndexedDB.

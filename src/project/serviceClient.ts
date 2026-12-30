@@ -1,3 +1,4 @@
+import { AssetTextDrafts } from './assetTextDrafts'
 import {ResourceLifecycle} from './resourceLifecycle'
 import {EXPLORER_ORGANIZATION_PATH,parseOrganization,serializeOrganization,relocateOrganization} from './explorerOrganization'
 import { request, ServiceError, type Connection, type Lease, type Snapshot } from '../collab/protocol'
@@ -106,6 +107,7 @@ export class ProjectClient {
     return version
   }
   readonly transactions: EditTransactions
+  readonly assetTextDrafts: AssetTextDrafts
   onSaved?: (paths: string[]) => void
   onCapture?: (edit: FileEdit) => FileEdit
   onCommitted?: (edits: FileEdit[], replayed: boolean) => Promise<void>
@@ -116,6 +118,7 @@ export class ProjectClient {
     this.serverClock = snapshot.serverTime ?? Date.now(); this.serverClockAt = performance.now()
     this.editing = new FileEditing(this)
     this.transactions = new EditTransactions(edits => this.capture(edits), (edits, attempt) => this.perform(edits, attempt))
+    this.assetTextDrafts = new AssetTextDrafts(this.transactions)
     this.transactions.subscribe(()=>this.resourceLifecycle.settle(this.transactions.getSnapshot().transactions))
     this.transactions.onSettled = replayed => {
       // TextMap reads staged text first. Notify editors only after the exact
@@ -552,11 +555,16 @@ export class ProjectClient {
     if (this.transactions.editorDirtyPaths().some(draft => paths.some(path => draft === path || draft.startsWith(`${path}/`)))) {
       throw new Error('该资源还有未完成的自动提交，请先处理，再改名或删除；输入保持原状')
     }
-    const drafts = this.transactions.stagedWrites()
-    if (!drafts.length || !paths.length) return
-    const plan = await this.planOperations(drafts.map(edit => ({ op: 'write', path: edit.path, destination: null })))
+    const assetDrafts = () => new Set([
+      ...this.transactions.stagedWrites().map(edit => edit.path),
+      ...this.assetTextDrafts.paths(),
+    ])
+    const drafts = assetDrafts()
+    if (!drafts.size || !paths.length) return
+    const plan = await this.planOperations([...drafts].map(path => ({ op: 'write', path, destination: null })))
+    const current = [...assetDrafts()]
     if (plan.relations.some(relation => relation.kind === 'ownership' && paths.some(path => relation.from === path || relation.from.startsWith(`${path}/`))
-      && this.transactions.stagedWrites().some(edit => edit.path === relation.to || edit.path.startsWith(`${relation.to}/`)))) {
+      && current.some(path => path === relation.to || path.startsWith(`${relation.to}/`)))) {
       throw new Error('该资源还有未保存的关联修改，请先保存，再改名或删除；草稿保持原状')
     }
   }

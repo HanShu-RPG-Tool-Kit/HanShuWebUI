@@ -511,8 +511,8 @@ export function AudiovisualWorkspace({
   const view = useViewFlags(audiovisualViewFlags)
   /** assets/ 的写操作与剧本共用同一个能力模块（见 workspaces/assetManager）。 */
   const assetActions = createAssetActions({
-    workspaceRef: { current: session.workspace },
-    projectRef: { current: session.binding },
+    workspaceRef: { get current() { return getProjectSession().workspace } },
+    projectRef: { get current() { return getProjectSession().binding } },
     commitWorkspace: (next) => setProjectSession({ workspace: next }),
   })
   const [openAssetIds, setOpenAssetIds] = useState<string[]>([])

@@ -305,7 +305,7 @@ export const StageplayWorkspace = forwardRef<
   }
 
   /** Agent 运行时由插件自行管理；工作区只接收「Run 活跃」与「锁定路径」两个信号 */
-  const [agentRunning, setAgentRunning] = useState(false)
+  const agentRunningRef = useRef(false)
   const [agentLockedPaths, setAgentLockedPaths] = useState<readonly string[]>([])
   /** 当前工作区的插件面板贡献点（经 loader 获取，不 import 插件组件） */
   const [pluginPanels, setPluginPanels] = useState<PanelContribution[]>([])
@@ -646,13 +646,11 @@ export const StageplayWorkspace = forwardRef<
    * 覆盖掉这次手工编辑。
    */
   const handleSaveTextAsset = async (content: string) => {
-    const hit = activeAssetHit
-    if (!hit) return
-    if (agentRunning) {
-      void alertDialog('Agent 运行中，暂不可保存。等这一轮结束（或点停止）再保存。')
-      return
+    if (!activeAssetHit) throw new Error('未找到要保存的资产')
+    const { pkg, asset } = activeAssetHit
+    if (agentRunningRef.current || isLockedAssetPath(agentLockedAssetPathsRef.current, asset.path)) {
+      throw new Error('Agent 正在使用该资产  请稍后再保存')
     }
-    const { pkg, asset } = hit
     const mime = asset.mime || TEXT_ASSET_MIME
     const blob = new Blob([content], { type: mime })
     const sourceClient = projectRef.current?.handle.client
@@ -1856,21 +1854,20 @@ export const StageplayWorkspace = forwardRef<
 
   const persistNow = () => {
     // 文档 §7：Run 活跃 → 保存按钮、快捷键、自动保存全部禁用
-    if (agentRunning) {
+    if (agentRunningRef.current) {
       void alertDialog('Agent 运行中，暂不可保存。等这一轮结束（或点停止）再保存。')
       return
     }
     const text = valueRef.current
     // 落点用正文的归属：Ctrl+S 保存的是"你正在看的那份"，它属于谁就写给谁
     const id = bufferOwnerRef.current ?? activeIdRef.current
-    if (!id) return
-    const name = findScript(workspaceRef.current, id)?.script.name ?? ''
-    if (isHanshuFile(name)) syncRolesFromText(text)
-
-    let next = updateScriptContent(workspaceRef.current, id, text)
-
-    commitWorkspace(next)
-    setSavedAt(Date.now())
+    // 没打开剧本时也要保存资产编辑器里的修改
+    if (id) {
+      const name = findScript(workspaceRef.current, id)?.script.name ?? ''
+      if (isHanshuFile(name)) syncRolesFromText(text)
+      commitWorkspace(updateScriptContent(workspaceRef.current, id, text))
+      setSavedAt(Date.now())
+    }
 
     if (projectRef.current) {
       const boundId = projectRef.current.manifest.id
@@ -2617,7 +2614,7 @@ export const StageplayWorkspace = forwardRef<
         },
         getLocale: () => localeRef.current,
         setReadOnlyPaths: (paths) => setAgentLockedPaths(paths),
-        setRunActive: (active) => setAgentRunning(active),
+        setRunActive: (active) => { agentRunningRef.current = active },
         isSaveBusy: () => projectBusyRef.current,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps

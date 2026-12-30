@@ -353,10 +353,44 @@ await test('结构操作按S归属拦截未保存语言，引用资源不被误�
   try {
     await assert.rejects(client.assertSourceDraftsSaved(source), /未保存的关联/)
     assert.equal(client.transactions.stagedText(labels), 'local labels')
+    const editing = new ProjectClient(client.connection, client.snapshot)
+    editing.assetTextDrafts.set(labels, { assetId: 'labels', text: '{}', error: null, save: () => {} })
+    await assert.rejects(editing.assertSourceDraftsSaved(source), /未保存的关联/)
     const other = new ProjectClient(client.connection, client.snapshot)
     await other.transactions.stageWrite({ op: 'write', path: kit, data: 'local kit' })
     await other.assertSourceDraftsSaved(source)
   } finally { globalThis.fetch = oldFetch }
+})
+
+await test('资产保存期间继续输入时保留新草稿', async () => {
+  const client = new ProjectClient({ url: 'http://asset.test', token: '' }, { role: 'editor' } as never)
+  const other = new ProjectClient(client.connection, client.snapshot)
+  const path = 'assets/story.txt'
+  const gate = deferred()
+  const draft = { assetId: 'story', text: 'first', error: null, save: () => gate.promise }
+  client.assetTextDrafts.set(path, draft)
+  assert.equal(other.assetTextDrafts.get(path, 'story'), undefined)
+  assert.equal(client.assetTextDrafts.get(path, 'another'), undefined)
+  const saving = client.assetTextDrafts.flush()
+  client.assetTextDrafts.set(path, { ...draft, text: 'second' })
+  gate.resolve()
+  await saving
+  assert.equal(client.assetTextDrafts.get(path, 'story')?.text, 'second')
+  assert.deepEqual(client.transactions.editorDirtyPaths(), [path])
+  await client.assetTextDrafts.flush()
+  assert.deepEqual(client.transactions.editorDirtyPaths(), [])
+})
+
+await test('资产草稿准备失败后可以重试', async () => {
+  const client = new ProjectClient({ url: 'http://asset.test', token: '' }, { role: 'editor' } as never)
+  const path = 'assets/story.json'
+  const draft = { assetId: 'story', text: '{}', error: null, save: async () => { throw new Error('mirror failed') } }
+  client.assetTextDrafts.set(path, draft)
+  await assert.rejects(client.assetTextDrafts.flush(), /mirror failed/)
+  assert.equal(client.assetTextDrafts.get(path, 'story')?.text, '{}')
+  client.assetTextDrafts.set(path, { ...draft, text: '{', error: 'invalid json' })
+  await assert.rejects(client.assetTextDrafts.flush(), /invalid json/)
+  assert.equal(client.assetTextDrafts.get(path, 'story')?.text, '{')
 })
 
 console.log(`编辑器事务边界：${checks} 项通过`)
