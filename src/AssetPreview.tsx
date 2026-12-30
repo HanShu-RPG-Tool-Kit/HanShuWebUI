@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
-import Editor, { type OnMount } from '@monaco-editor/react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import Editor from '@monaco-editor/react'
+import { getProjectSession, useProjectSession } from './project/projectSession'
+import type { ProjectClient } from './project/serviceClient'
 import type { AssetFile } from './workspace'
-import { editorLanguageForFile } from './workspace'
+import { editorLanguageForFile, findAsset } from './workspace'
 import {
   assetFileName,
   isAudioAsset,
@@ -47,27 +49,37 @@ function jsonErrorOf(raw: string, enabled: boolean): string | null {
   }
 }
 
-export function AssetPreview({
+const noSubscription = () => () => {}
+
+export function AssetPreview(props: AssetPreviewProps) {
+  const client = useProjectSession().binding?.handle.client
+  // 切换资产时不能沿用上个文件的正文和撤销记录
+  const key = JSON.stringify([client?.snapshot.session.id, props.packageId, props.asset.id, props.asset.path])
+  return <AssetContent key={key} {...props} client={client} />
+}
+
+function AssetContent({
+  client,
   packageId,
   asset,
   onSaveText,
   readOnly = false,
-}: AssetPreviewProps) {
+}: AssetPreviewProps & { client?: ProjectClient }) {
   const [url, setUrl] = useState<string | null>(null)
   const [text, setText] = useState<string | null>(null)
-  const [draft, setDraft] = useState<string | null>(null)
+  const drafts = client?.assetTextDrafts
+  const draft = useSyncExternalStore(
+    drafts?.subscribe ?? noSubscription,
+    () => drafts?.get(asset.path, asset.id),
+    () => undefined,
+  )
   const [error, setError] = useState<string | null>(null)
   const urlRef = useRef<string | null>(null)
-  const draftRef = useRef<string | null>(null)
-  const textRef = useRef<string | null>(null)
-  const savingRef = useRef(false)
-  const saveTextRef = useRef(onSaveText)
-
   const json = isJsonAsset(asset.path, asset.mime)
   const texty = isTextAsset(asset.path, asset.mime)
   /** 文本资产有保存入口时用 Monaco；被 Agent 锁住时 Monaco 只读 */
   const showEditor = texty && onSaveText != null
-  const editable = showEditor && !readOnly
+  const editable = showEditor && !readOnly && !!client && client.snapshot.role !== 'viewer'
 
   useEffect(() => {
     let cancelled = false
@@ -88,9 +100,6 @@ export function AssetPreview({
           const raw = await blob.text()
           if (cancelled) return
           setText(raw)
-          // 只有在没有未保存草稿时才清空草稿：否则外部写入（例如键槽编辑）
-          // 触发的重读会把用户正在编辑的内容丢掉。
-          setDraft((prev) => (prev === null || prev === raw ? null : prev))
         }
         const next = URL.createObjectURL(blob)
         if (urlRef.current) URL.revokeObjectURL(urlRef.current)
@@ -115,35 +124,23 @@ export function AssetPreview({
   const name = assetFileName(asset.path)
   const audio = isAudioAsset(asset.path, asset.mime)
   const image = isImageAsset(asset.path, asset.mime)
-  const current = draft ?? text ?? ''
-  const dirty = draft !== null && draft !== text
-  const syntaxError = dirty ? jsonErrorOf(current, json) : null
-  draftRef.current = draft
-  textRef.current = text
-  saveTextRef.current = editable ? onSaveText : undefined
+  const current = draft?.text ?? text ?? ''
+  const syntaxError = draft?.error
 
-  const save = async () => {
-    const saveText = saveTextRef.current
-    if (!saveText || savingRef.current) return
-    const next = draftRef.current
-    const baseline = textRef.current
-    if (next === null || next === baseline) return
-    const err = jsonErrorOf(next, json)
-    if (err) return
-    savingRef.current = true
-    try {
-      await saveText(next)
-      // 保存成功后以草稿为准，避免 updatedAt 变化触发的重读把光标跳走
-      setText(next)
-      setDraft((draft) => draft === next ? null : draft)
-    } finally {
-      savingRef.current = false
-    }
-  }
-
-  const handleMount: OnMount = (editor, monaco) => {
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      void save()
+  const editText = (next: string | undefined) => {
+    if (!editable || !client || !onSaveText) return
+    const value = next ?? ''
+    client.assetTextDrafts.set(asset.path, value === text ? undefined : {
+      assetId: asset.id,
+      text: value,
+      error: jsonErrorOf(value, json),
+      save: content => {
+        const live = getProjectSession()
+        if (live.binding?.handle.client !== client || findAsset(live.workspace, asset.id)?.asset.path !== asset.path) {
+          throw new Error('工程或资产已切换  原草稿未写入')
+        }
+        return onSaveText(content)
+      },
     })
   }
 
@@ -173,10 +170,7 @@ export function AssetPreview({
             theme={HANSHU_THEME_ID}
             beforeMount={registerHanshuLanguage}
             value={current}
-            onChange={(next) => {
-              if (editable) setDraft(next ?? '')
-            }}
-            onMount={handleMount}
+            onChange={editText}
             options={{
               readOnly: !editable,
               minimap: { enabled: false },

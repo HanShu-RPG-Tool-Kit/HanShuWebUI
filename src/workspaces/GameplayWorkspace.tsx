@@ -3040,8 +3040,8 @@ export function GameplayWorkspace({
   const viewFlags = useViewFlags(gameplayViewFlags);
   /** assets/ 的写操作与剧本、视听共用同一个能力模块（见 workspaces/assetManager）。 */
   const assetActions = createAssetActions({
-    workspaceRef: { current: session.workspace },
-    projectRef: { current: session.binding },
+    workspaceRef: { get current() { return getProjectSession().workspace } },
+    projectRef: { get current() { return getProjectSession().binding } },
     commitWorkspace: (next) => setProjectSession({ workspace: next }),
   });
   /** 资产页签与文档 openKeys 分开：文档模型不认 asset: 前缀。 */

@@ -21,7 +21,7 @@ import {
  */
 export function useFolderDropTarget(options: {
   onFiles(files: File[]): void;
-  onPayload(source: DragSource): void;
+  onPayload(source: DragSource, copy: boolean): void;
 }) {
   const [active, setActive] = useState(false);
   const resolve = (event: DragEvent) =>
@@ -50,7 +50,7 @@ export function useFolderDropTarget(options: {
         event.stopPropagation();
         if (event.dataTransfer) {
           event.dataTransfer.dropEffect =
-            intent.action === "move-into-folder" ? "move" : "copy";
+            intent.action === "move-into-folder" && !(event.ctrlKey && intent.source.kind === "asset") ? "move" : "copy";
         }
         setActive(true);
       },
@@ -77,7 +77,7 @@ export function useFolderDropTarget(options: {
           return;
         }
         if (intent.action === "move-into-folder" && source) {
-          options.onPayload(source);
+          options.onPayload(source, event.ctrlKey);
         }
       },
     },
